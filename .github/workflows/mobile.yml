@@ -3,7 +3,7 @@ name: Mobile
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main]
+    branches: [main, 'codex/**']
   push:
     branches: [main]
 
