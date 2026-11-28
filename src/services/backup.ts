@@ -6,22 +6,44 @@
 import type { Env } from "../env";
 import { sha256Hex } from "../lib/crypto";
 
-const BACKUP_TABLES = [
-  "tenants", "api_keys",
+/**
+ * Gesicherte Tabellen, Eltern vor Kindern: `scripts/restore-d1.ts` spielt in
+ * dieser Reihenfolge ein, und D1 prüft Fremdschlüssel je Datei.
+ *
+ * Jede Tabelle aus `migrations/` steht hier ODER in BACKUP_EXCLUDED — das
+ * prüft `tests/services/backup-tables.spec.ts`. Eine neue Migration ohne
+ * Eintrag lässt die CI rot werden.
+ *
+ * `tenant_module_credentials` ist nur Chiffrat (AES-GCM). Ohne das Worker-
+ * Secret `MODULE_KEK` in derselben Generation (`kek_version`) ist die Zeile nach
+ * einem Restore wertlos; der Schlüssel liegt im Schlüsselspeicher, nicht im Backup.
+ */
+export const BACKUP_TABLES = [
+  "tenants", "api_keys", "api_key_issuances",
+  "staff_users", "staff_login_codes",
+  "tenant_modules", "tenant_module_credentials",
   "customers",
   "products", "product_images",
   "price_lists", "price_list_items", "qty_breaks", "customer_special_prices", "customer_price_list_assignments",
   "tax_rules",
   "warehouses", "stock_movements", "stock_batches",
-  "orders", "order_lines",
+  "orders", "order_lines", "customer_order_operations",
   "auth_authenticators", "auth_authorization_codes", "auth_refresh_tokens", "auth_magic_link_tokens",
   "outbox_events", "webhook_subscriptions", "webhook_deliveries",
   "tenant_pricing_feeds", "feed_runs",
   "client_min_versions",
   "invoices", "invoice_number_seq",
   "devices",
+  "supplier_sync_state", "supplier_records", "supplier_purchase_orders", "supplier_dispatches", "supplier_return_handoffs",
+  "sourcing_rules", "product_sources", "product_sourcing_state", "supplier_purchase_requests",
   "cron_runs", "cron_job_state",
-];
+] as const;
+
+/** Bewusst NICHT gesichert — mit Grund. Gilt nur für Tabellen aus `migrations/`. */
+export const BACKUP_EXCLUDED: Record<string, string> = {
+  _migrations_meta: "Schema-Buchhaltung: schreibt jede Migration beim Einspielen des Schemas selbst",
+  idempotency_locks: "kurzlebige In-Flight-Sperren; der zugehörige Antwort-Body liegt nur 24h in KV, ein zurückgespielter Lock 'in_flight' würde Wiederholungen mit 409 blockieren",
+};
 
 export interface BackupResult {
   r2_key: string;
@@ -29,6 +51,8 @@ export interface BackupResult {
   hash: string;
   rows_total: number;
   table_counts: Record<string, number>;
+  /** Tabellen, deren Sicherung scheiterte (im Manifest mit -1). Leer = vollständig. */
+  failed_tables: string[];
 }
 
 /**
@@ -130,5 +154,6 @@ export async function dailyBackup(env: Env): Promise<BackupResult> {
     customMetadata: { hash: manifestHash, rows_total: String(rowsTotal), schema_version: "build-plan/1.0" },
   });
 
-  return { r2_key: manifestKey, bytes: totalBytes, hash: manifestHash, rows_total: rowsTotal, table_counts: counts };
+  const failed = Object.keys(counts).filter((t) => counts[t]! < 0);
+  return { r2_key: manifestKey, bytes: totalBytes, hash: manifestHash, rows_total: rowsTotal, table_counts: counts, failed_tables: failed };
 }

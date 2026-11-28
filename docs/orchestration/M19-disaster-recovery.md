@@ -121,6 +121,9 @@ Siehe `docs/runbooks/disaster-restore.md`. Vereinfacht:
 - DR-Drill jährlich auf Staging — komplett restoren, Smoke-Test laufen lassen
 - Backup-Integrity-Test täglich (Hash-Verify)
 - Runbook-Walkthrough mit Junior-Engineer (Lesbarkeit)
+- Vollständigkeit: `tests/services/backup-tables.spec.ts` prüft jede Tabelle aus
+  `migrations/` gegen `BACKUP_TABLES`/`BACKUP_EXCLUDED` und die Reihenfolge Eltern vor Kindern
+- Probe-Wiederherstellung auf Staging mit Messwerten: Tabelle im Runbook
 
 ## Learnings
 
