@@ -21,7 +21,7 @@ import type { Alarm } from "./watch";
 
 /** Präfixe der Alarm-IDs, die aus Metriken stammen (für „Lage unbekannt“). */
 export const METRIC_ALARM_PREFIXES: readonly string[] = [
-  "api_availability_burn_",
+  "api_availability_burn_", // gitleaks:allow -- Alarm-ID, kein Schluessel
   "p99_latency_breach",
   "auth_failure_spike:",
   "metrics_unavailable",
