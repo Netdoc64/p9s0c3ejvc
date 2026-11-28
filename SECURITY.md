@@ -65,10 +65,15 @@ Stattdessen:
 - **DSGVO Art. 17 (Recht auf Vergessen)**: `POST /v1/dsgvo/pseudonymize-customer`
   ersetzt PII (name, email, phone, addresses) im `customers`-Master durch
   deterministische sha256-Tags. Customer-ID, tenant-Beziehung und Bestellungen
-  bleiben referenziert.
+  bleiben referenziert. Mitbehandelt: Anmelde-Kennungen (getaggt + widerrufen),
+  Anmelde-/Autorisierungscodes (gelöscht), Sitzungen (widerrufen), Geräte (gelöscht).
 - **DSGVO Art. 15 + Art. 20 (Auskunft + Datenübertragbarkeit)**:
-  `GET /v1/dsgvo/customer-export/:id` liefert ein selbst-konsistentes JSON-Bundle
-  (Customer + Orders + Invoices + Devices).
+  `GET /v1/dsgvo/customers/{id}/export` (nur Inhaber / API-Key mit vollem Scope)
+  liefert ein selbst-konsistentes JSON-Bundle: Stammdaten, Adressen, Bestellungen
+  (Kundensicht), Rechnungsnummern, Retouren, Geräte, Anmeldevorgänge — ohne
+  Hashes, Tokens, Codes und interne Order-Teile.
+- **Löschfristen (Art. 5 Abs. 1 lit. e)**: Cron-Job `dsgvo-retention`, Fristen in
+  [`docs/datenschutz-fristen.md`](docs/datenschutz-fristen.md).
 - **Order-Snapshot-Retention (#P-008)**: `customer_snapshot` in `orders` enthält
   Name/VAT-ID/Country zum Bestellzeitpunkt. Diese werden bei Pseudonymize NICHT
   überschrieben — §147 AO + §257 HGB verlangen 10y Aufbewahrung von Rechnungs-

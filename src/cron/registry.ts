@@ -38,6 +38,11 @@ export function getJobByCron(cron: string): CronJob | undefined {
   return undefined;
 }
 
+/** Alle Jobs eines Cron-Ausdrucks, in Registrierungsreihenfolge (ein Trigger kann mehrere Jobs tragen). */
+export function getJobsByCron(cron: string): CronJob[] {
+  return [...REGISTRY.values()].filter((job) => job.cron === cron);
+}
+
 export function allJobs(): CronJob[] {
   return [...REGISTRY.values()];
 }

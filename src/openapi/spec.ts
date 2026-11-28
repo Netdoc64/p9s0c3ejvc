@@ -1130,7 +1130,7 @@ paths["/v1/dsgvo/pseudonymize-customer"] = {
   post: {
     tags: ["customers"], security: TENANT_AUTH,
     summary: "DSGVO: Customer pseudonymisieren (Recht auf Vergessenwerden)",
-    description: "Ersetzt PII-Felder (name, email, phone, addresses) durch sha256-Hash-Tags. Customer-ID, tenant-Beziehung und Bestellungen bleiben referenziert für 10-Jahre-Aufbewahrungspflicht. Setzt deleted_at + pseudonymized_at.",
+    description: "Nur Inhaber. Ersetzt PII-Felder (name, email, phone, addresses) durch sha256-Hash-Tags; Anmelde-Kennungen werden getaggt und widerrufen, Anmelde-/Autorisierungscodes und Geräte gelöscht, Sitzungen widerrufen. Customer-ID, tenant-Beziehung und Bestellungen bleiben referenziert für 10-Jahre-Aufbewahrungspflicht. Setzt deleted_at + pseudonymized_at.",
     operationId: "pseudonymizeCustomer",
     requestBody: { required: true, content: { "application/json": { schema: {
       type: "object",
@@ -1141,8 +1141,43 @@ paths["/v1/dsgvo/pseudonymize-customer"] = {
       },
     } } } },
     responses: {
-      200: { description: "Pseudonymized", content: { "application/json": { schema: { type: "object", properties: { customer_id: { type: "string" }, pseudonymized_at: { type: "string", format: "date-time" }, fields_replaced: { type: "array", items: { type: "string" } } } } } } },
+      200: { description: "Pseudonymized", content: { "application/json": { schema: { type: "object", properties: { customer_id: { type: "string" }, pseudonymized_at: { type: "string", format: "date-time" }, fields_replaced: { type: "array", items: { type: "string" } }, related: { type: "object", description: "Mitbehandelt (Anzahlen)", properties: { authenticators_revoked: { type: "integer" }, login_codes_deleted: { type: "integer" }, sessions_revoked: { type: "integer" }, authorization_codes_deleted: { type: "integer" }, devices_removed: { type: "integer" } } } } } } } },
       404: PROBLEM_RESPONSE("Customer nicht gefunden"),
+    },
+  },
+};
+
+paths["/v1/dsgvo/customers/{id}/export"] = {
+  get: {
+    tags: ["customers"], security: TENANT_AUTH,
+    summary: "DSGVO: Auskunft / Datenexport eines Kunden (Art. 15 + 20)",
+    description: "Nur Inhaber (Mitarbeiter-Rolle owner) oder API-Key mit vollem Scope. Liefert alle zu dem Kunden gespeicherten Daten: Stammdaten, Adressen, Bestellungen in Kundensicht (mit customer_snapshot), Rechnungsnummern, Retouren, Geräte und Anmeldevorgänge. Enthält nie Hashes, Tokens, Codes, Push-Tokens oder interne Order-Teile (plan, audit, gates_log). Kunde eines anderen Mandanten: 404.",
+    operationId: "exportCustomerData",
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", pattern: "^cust_" } }],
+    responses: {
+      200: { description: "Export (Content-Disposition: attachment)", content: { "application/json": { schema: {
+        type: "object",
+        required: ["schema_version", "exported_at", "customer", "addresses", "orders", "invoices", "returns", "devices", "sign_in"],
+        properties: {
+          schema_version: { type: "string", enum: ["dsgvo-export/2.0"] },
+          exported_at: { type: "string", format: "date-time" },
+          customer: { type: "object", description: "Stammdaten" },
+          addresses: { type: "object" },
+          orders: { type: "array", items: { type: "object", description: "Kundensicht der Bestellung plus customer_snapshot" } },
+          invoices: { type: "array", items: { type: "object", properties: { invoice_number: { type: "string" }, order_id: { type: "string" }, total_cents: { type: "integer" }, currency: { type: "string" }, country: { type: "string" }, generated_at: { type: "string", nullable: true }, created_at: { type: "string" } } } },
+          returns: { type: "array", items: { type: "object" } },
+          devices: { type: "array", items: { type: "object", description: "ohne push_token" } },
+          sign_in: { type: "object", properties: {
+            authenticators: { type: "array", items: { type: "object" } },
+            login_codes: { type: "array", items: { type: "object", description: "ohne Code/Hash" } },
+            sessions: { type: "array", items: { type: "object", description: "ohne Token/Hash" } },
+            authorizations: { type: "array", items: { type: "object", description: "ohne Code/PKCE-Challenge" } },
+          } },
+          notes: { type: "array", items: { type: "string" } },
+        },
+      } } } },
+      403: PROBLEM_RESPONSE("Kein Inhaber bzw. API-Key ohne vollen Scope"),
+      404: PROBLEM_RESPONSE("Kunde nicht gefunden"),
     },
   },
 };
