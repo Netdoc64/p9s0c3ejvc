@@ -37,16 +37,26 @@ dsgvoRoutes.post("/pseudonymize-customer", ownerOnly(), async (c) => {
 });
 
 /**
- * DSGVO Art. 15+20: Customer-Datenexport (#P-009).
+ * DSGVO Art. 15 + 20: alles, was zu einem Kunden gespeichert ist, als JSON.
+ *
+ * Nur ein Inhaber (Mitarbeiter-Rolle owner) oder ein API-Key mit vollem Scope:
+ * der Export bündelt sämtliche personenbezogenen Daten eines Kunden — mehr als
+ * jede einzelne Leseansicht. Ein Kunde eines anderen Mandanten ist „nicht
+ * gefunden“ (GH-CUST-001), nicht „verboten“.
+ *
+ * Löst `GET /customer-export/:id` ab: der lieferte das rohe Order-Dokument
+ * (plan, audit, Lager) und Rechnungs-PDF-Schlüssel mit.
  */
-dsgvoRoutes.get("/customer-export/:id", async (c) => {
+dsgvoRoutes.use("/customers/:id/export", rateLimit({ class: "write_critical" }));
+dsgvoRoutes.get("/customers/:id/export", ownerOnly(), async (c) => {
   const tenant_id = c.var.tenant_id;
   if (!tenant_id) throw new CodedError("GH-AUTH-001");
+  if ((c.var.api_key_scope ?? "full") !== "full") throw new CodedError("GH-AUTH-004");
   const id = c.req.param("id");
-  if (!id.startsWith("cust_")) throw new CodedError("GH-INPUT-001", { reason: "id must start with cust_" });
-  const db = getDb(c.env.DB);
-  const result = await exportCustomerData(db, { tenant_id, customer_id: id });
+  if (!/^cust_[A-Za-z0-9_-]{1,64}$/.test(id)) throw new CodedError("GH-INPUT-001", { reason: "id must start with cust_" });
+  const result = await exportCustomerData(c.env, { tenant_id, customer_id: id });
   return c.json(result, 200, {
     "Content-Disposition": `attachment; filename="customer-export-${id}.json"`,
+    "Cache-Control": "no-store",
   });
 });

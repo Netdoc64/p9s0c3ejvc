@@ -1,5 +1,5 @@
 import type { Env } from "../env";
-import { allJobs, getJobByCron, registerJob } from "./registry";
+import { allJobs, getJobByCron, getJobsByCron, registerJob } from "./registry";
 import { runJob } from "./runner";
 import { supplierSyncJob } from "./jobs/supplier-sync";
 import { opsWatchJob } from "./jobs/ops-watch";
@@ -10,6 +10,7 @@ import { pricingFeedPullJob } from "./jobs/pricing-feed-pull";
 import { outboxSweepJob } from "./jobs/outbox-sweep";
 import { backupDailyJob } from "./jobs/backup-daily";
 import { idempotencyCleanupJob } from "./jobs/idempotency-cleanup";
+import { dsgvoRetentionJob } from "./jobs/dsgvo-retention";
 
 let bootstrapped = false;
 
@@ -24,6 +25,7 @@ export function bootstrapCronRegistry(): void {
   registerJob(outboxSweepJob);
   registerJob(backupDailyJob);
   registerJob(idempotencyCleanupJob);
+  registerJob(dsgvoRetentionJob);
   bootstrapped = true;
 }
 
@@ -31,14 +33,22 @@ bootstrapCronRegistry();
 
 export async function scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
   bootstrapCronRegistry();
-  const job = getJobByCron(controller.cron);
-  if (!job) {
+  const jobs = getJobsByCron(controller.cron);
+  if (jobs.length === 0) {
     console.error(JSON.stringify({ level: "error", error_code: "GH-CRON-001", detail: "no_job_for_cron", cron: controller.cron }));
     return;
   }
-  const result = await runJob(job, env, ctx, "cron");
-  console.log(JSON.stringify({ level: result.status === "failed" ? "error" : "info", event: "cron.run", ...result }));
+  // Nacheinander: jeder Job hat sein eigenes Lock und seinen eigenen cron_runs-Eintrag;
+  // ein Fehler im einen hält den nächsten nicht auf (runJob fängt ihn).
+  for (const job of jobs) {
+    try {
+      const result = await runJob(job, env, ctx, "cron");
+      console.log(JSON.stringify({ level: result.status === "failed" ? "error" : "info", event: "cron.run", ...result }));
+    } catch (err) {
+      console.error(JSON.stringify({ level: "error", error_code: "GH-CRON-001", event: "cron.run", job_id: job.id, detail: err instanceof Error ? err.message : String(err) }));
+    }
+  }
 }
 
-export { allJobs, getJobByCron, registerJob };
+export { allJobs, getJobByCron, getJobsByCron, registerJob };
 export { runJob };

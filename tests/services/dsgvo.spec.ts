@@ -15,6 +15,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  for (const table of ["auth_authorization_codes", "auth_refresh_tokens", "auth_magic_link_tokens", "auth_authenticators", "devices"]) {
+    await env.DB.prepare(`DELETE FROM ${table}`).run();
+  }
   await env.DB.prepare("DELETE FROM customers").run();
   await clearTenants();
 });
@@ -113,6 +116,38 @@ describe("DSGVO Pseudonymisierung", () => {
     await expect(pseudonymizeCustomer(getDb(env.DB), {
       tenant_id: otherTenant.tenant_id, customer_id: id, reason: "x",
     })).rejects.toMatchObject({ code: "GH-CUST-001" });
+  });
+
+  it("behandelt Anmeldedaten und Geräte mit — nur des einen Kunden", async () => {
+    const id = await seedCustomer();
+    const other = newId("customer");
+    const ts = new Date().toISOString();
+    const later = new Date(Date.now() + 3_600_000).toISOString();
+    await getDb(env.DB).insert(customers).values({ id: other, tenant_id: tenant.tenant_id, name: "Bleibt", country: "DE", b2b_b2c: "b2b", vat_status: "valid", addresses: "{}", metadata: "{}", created_at: ts, updated_at: ts });
+    const run = (sql: string, ...args: unknown[]) => env.DB.prepare(sql).bind(...args).run();
+    for (const c of [id, other]) {
+      await run("INSERT INTO auth_authenticators (id, customer_id, tenant_id, type, identifier, created_at) VALUES (?, ?, ?, 'magic_link', ?, ?)", `aa_${c}`, c, tenant.tenant_id, `${c}@kunde.example`, ts);
+      await run("INSERT INTO auth_magic_link_tokens (id, tenant_id, customer_id, email, code_hash, expires_at, created_at) VALUES (?, ?, ?, 'x@kunde.example', 'h', ?, ?)", `ml_${c}`, tenant.tenant_id, c, later, ts);
+      await run("INSERT INTO auth_refresh_tokens (id, tenant_id, customer_id, token_hash, scope, family_id, issued_at, expires_at) VALUES (?, ?, ?, ?, 's', 'f', ?, ?)", `rt_${c}`, tenant.tenant_id, c, `h_${c}`, ts, later);
+      await run("INSERT INTO auth_authorization_codes (code_hash, tenant_id, customer_id, client_id, code_challenge, code_challenge_method, scope, expires_at, created_at) VALUES (?, ?, ?, 'app', 'c', 'S256', 's', ?, ?)", `ac_${c}`, tenant.tenant_id, c, later, ts);
+      await run("INSERT INTO devices (id, tenant_id, customer_id, platform, push_token, last_seen_at, created_at) VALUES (?, ?, ?, 'ios', ?, ?, ?)", `dv_${c}`, tenant.tenant_id, c, `push_${c}`, ts, ts);
+    }
+    const r = await pseudonymizeCustomer(getDb(env.DB), { tenant_id: tenant.tenant_id, customer_id: id, reason: "DSGVO-Antrag-2026-002 Mitbehandlung" });
+    expect(r.related).toEqual({ authenticators_revoked: 1, login_codes_deleted: 1, sessions_revoked: 1, authorization_codes_deleted: 1, devices_removed: 1 });
+
+    const one = <T>(sql: string, ...args: unknown[]) => env.DB.prepare(sql).bind(...args).first<T>();
+    const auth = await one<{ identifier: string; revoked_at: string | null }>("SELECT identifier, revoked_at FROM auth_authenticators WHERE id = ?", `aa_${id}`);
+    expect(auth?.identifier).toMatch(/^<sha256:[0-9a-f]+>$/);
+    expect(auth?.revoked_at).toBeTruthy();
+    expect((await one<{ revoke_reason: string }>("SELECT revoke_reason FROM auth_refresh_tokens WHERE id = ?", `rt_${id}`))?.revoke_reason).toBe("dsgvo_pseudonymized");
+    for (const [table, col] of [["auth_magic_link_tokens", "id"], ["auth_authorization_codes", "code_hash"], ["devices", "id"]] as const) {
+      const prefix = { auth_magic_link_tokens: "ml", auth_authorization_codes: "ac", devices: "dv" }[table];
+      expect(await one(`SELECT 1 AS x FROM ${table} WHERE ${col} = ?`, `${prefix}_${id}`), table).toBeNull();
+      expect(await one(`SELECT 1 AS x FROM ${table} WHERE ${col} = ?`, `${prefix}_${other}`), `${table} (anderer Kunde)`).not.toBeNull();
+    }
+    const otherAuth = await one<{ identifier: string; revoked_at: string | null }>("SELECT identifier, revoked_at FROM auth_authenticators WHERE id = ?", `aa_${other}`);
+    expect(otherAuth).toEqual({ identifier: `${other}@kunde.example`, revoked_at: null });
+    expect((await one<{ revoked_at: string | null }>("SELECT revoked_at FROM auth_refresh_tokens WHERE id = ?", `rt_${other}`))?.revoked_at).toBeNull();
   });
 
   it("Customer existiert nicht → GH-CUST-001", async () => {
