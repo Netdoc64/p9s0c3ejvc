@@ -75,11 +75,12 @@ if (values.drop) {
   const byTenant = [
     "supplier_purchase_requests", "product_sourcing_state", "product_sources", "sourcing_rules",
     "tenant_module_credentials", "tenant_modules", "staff_login_codes", "staff_users", "api_key_issuances",
-    "customer_order_operations", "supplier_return_handoffs", "supplier_dispatches", "supplier_purchase_orders",
+    "customer_order_operations", "supplier_dispatches", "supplier_purchase_orders",
     "supplier_records", "supplier_sync_state", "customer_price_list_assignments", "idempotency_locks", "devices",
     "outbox_events", "feed_runs", "tenant_pricing_feeds", "invoice_number_seq", "invoices",
   ];
   for (const t of byTenant) exec(`DELETE FROM ${t} WHERE tenant_id = ${q(T)}`);
+  exec(`DELETE FROM supplier_return_handoffs WHERE supplier_tenant_id = ${q(T)}`);
   exec(`DELETE FROM webhook_deliveries WHERE subscription_id IN (SELECT id FROM webhook_subscriptions WHERE tenant_id = ${q(T)})`);
   exec(`DELETE FROM webhook_subscriptions WHERE tenant_id = ${q(T)}`);
   exec(`DELETE FROM order_lines WHERE order_id IN (SELECT id FROM orders WHERE tenant_id = ${q(T)})`);
