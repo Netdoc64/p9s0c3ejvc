@@ -1,5 +1,7 @@
 # Runbook — API Availability Burn
 
+**Quelle:** Analytics-Engine-Datenpunkte (Binding `METRICS`, Schema in `src/observability/analytics.ts`), ausgewertet alle 15 min vom Betriebs-Wächter (`src/ops/metrics-alarms.ts`), Mail an `OPS_ALERT_EMAIL` nur bei Änderung. Braucht `ANALYTICS_API_TOKEN` + `ANALYTICS_ACCOUNT_ID`. Schwellen und Mindestmengen: `THRESHOLDS` dort.
+
 **SLO:** 99.9% / 30d (`api_availability_30d`)
 
 ## Trigger

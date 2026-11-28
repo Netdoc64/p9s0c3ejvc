@@ -1,5 +1,7 @@
 # Runbook — p99 Latency Breach
 
+**Quelle:** Analytics-Engine-Datenpunkte (Binding `METRICS`, Schema in `src/observability/analytics.ts`), ausgewertet alle 15 min vom Betriebs-Wächter (`src/ops/metrics-alarms.ts`), Mail an `OPS_ALERT_EMAIL` nur bei Änderung. Braucht `ANALYTICS_API_TOKEN` + `ANALYTICS_ACCOUNT_ID`. Schwellen und Mindestmengen: `THRESHOLDS` dort.
+
 **SLO:** p99 < 500ms für `/v1/orders/*` (`api_p99_latency`)
 
 ## Trigger
