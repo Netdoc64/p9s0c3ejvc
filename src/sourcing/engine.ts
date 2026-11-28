@@ -84,6 +84,11 @@ export async function recompute(env: Env, tenantId: string): Promise<RecomputeRe
   const listId = await defaultPriceList(env, tenantId, tenant.currency);
   const now = new Date().toISOString();
   const stmts: D1PreparedStatement[] = [];
+  // Alle Preise der Liste in EINER Abfrage: vorher eine je Artikel, nacheinander
+  // (500 Artikel ≈ 12 s, docs/lasttest-2026-11.md).
+  const items = await env.DB.prepare("SELECT id, sku_id, managed_by FROM price_list_items WHERE price_list_id = ?")
+    .bind(listId).all<{ id: string; sku_id: string; managed_by: string | null }>();
+  const itemBySku = new Map((items.results ?? []).map((r) => [r.sku_id, r]));
 
   for (const [sku, ls] of bySku) {
     const candidates = ls.flatMap((l) => {
@@ -107,7 +112,7 @@ export async function recompute(env: Env, tenantId: string): Promise<RecomputeRe
         price_cents = excluded.price_cents, available_units = excluded.available_units, delivery_from = excluded.delivery_from, expires_at = excluded.expires_at, reason = excluded.reason, computed_at = excluded.computed_at`)
       .bind(tenantId, sku, best.provider, best.connection, best.source_ref, cost, price, units, best.delivery_from, best.expires_at, rules.strategy, now));
 
-    const item = await env.DB.prepare("SELECT id, managed_by FROM price_list_items WHERE price_list_id = ? AND sku_id = ?").bind(listId, sku).first<{ id: string; managed_by: string | null }>();
+    const item = itemBySku.get(sku);
     if (item && item.managed_by !== "sourcing") { result.kept_manual++; continue; }
     stmts.push(item
       ? env.DB.prepare("UPDATE price_list_items SET unit_price_cents = ? WHERE id = ?").bind(price, item.id)

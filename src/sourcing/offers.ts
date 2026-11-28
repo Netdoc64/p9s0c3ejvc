@@ -40,27 +40,56 @@ async function disabledProviders(env: Env, tenantId: string): Promise<Set<string
   return new Set((rows.results ?? []).map((r) => r.module_id));
 }
 
+/**
+ * Geparste Datei-Schnappschüsse je Isolat. Schlüssel enthält die Revision
+ * (`sequence`): ein neuer Upload hat eine höhere und wird sofort gelesen, ein
+ * veralteter Eintrag kann also nie ausgeliefert werden. Vorher las jeder Aufruf
+ * von /v1/sourcing/offers den ganzen JSON-Blob aus D1 — im Lasttest genug, um
+ * D1 in „overloaded“ zu treiben (docs/lasttest-2026-11.md).
+ */
+const SNAPSHOT_CACHE_MAX = 64;
+const snapshotCache = new Map<string, { expires_at: string; offers: Offer[] }>();
+
+async function fileSnapshot(env: Env, tenantId: string, connection: string, sequence: number, currency: string): Promise<{ expires_at: string; offers: Offer[] } | null> {
+  const key = `${tenantId}|${connection}|${sequence}|${currency}`;
+  const hit = snapshotCache.get(key);
+  if (hit) return hit;
+  const row = await env.DB.prepare(
+    "SELECT data FROM supplier_records WHERE tenant_id = ? AND provider = 'file-import' AND connection = ? AND stream = 'offers' AND external_id = 'snapshot' AND deleted = 0 AND sequence = ?",
+  ).bind(tenantId, connection, sequence).first<{ data: string }>();
+  if (!row) return null;
+  const snap = JSON.parse(row.data) as { expires_at: string; items: Array<{ sku: string; name: string; unit: string; unit_price: string; currency: string; available_quantity: number; minimum_quantity: number }> };
+  const offers: Offer[] = [];
+  for (const it of snap.items) {
+    const cost = toCents(it.unit_price);
+    if (it.currency !== currency || !Number.isFinite(cost) || it.available_quantity <= 0) continue;
+    offers.push({
+      provider: "file-import", connection, source_ref: it.sku, sku: it.sku, name: it.name, unit: it.unit,
+      cost_cents: cost, currency: it.currency, available_quantity: it.available_quantity, minimum_quantity: it.minimum_quantity,
+      delivery_from: null, expires_at: snap.expires_at,
+    });
+  }
+  const entry = { expires_at: snap.expires_at, offers };
+  if (snapshotCache.size >= SNAPSHOT_CACHE_MAX) snapshotCache.delete(snapshotCache.keys().next().value as string);
+  snapshotCache.set(key, entry);
+  return entry;
+}
+
 export async function listOffers(env: Env, tenantId: string, currency: string): Promise<Offer[]> {
   const off = await disabledProviders(env, tenantId);
   const now = new Date().toISOString();
   const out: Offer[] = [];
 
   if (!off.has("file-import")) {
+    // Erst nur die Revisionen lesen (ohne den JSON-Blob); den Schnappschuss
+    // selbst nur, wenn dieses Isolat die Revision noch nicht kennt.
     const files = await env.DB.prepare(
-      "SELECT connection, data FROM supplier_records WHERE tenant_id = ? AND provider = 'file-import' AND stream = 'offers' AND external_id = 'snapshot' AND deleted = 0",
-    ).bind(tenantId).all<{ connection: string; data: string }>();
+      "SELECT connection, sequence FROM supplier_records WHERE tenant_id = ? AND provider = 'file-import' AND stream = 'offers' AND external_id = 'snapshot' AND deleted = 0",
+    ).bind(tenantId).all<{ connection: string; sequence: number }>();
     for (const row of files.results ?? []) {
-      const snap = JSON.parse(row.data) as { expires_at: string; items: Array<{ sku: string; name: string; unit: string; unit_price: string; currency: string; available_quantity: number; minimum_quantity: number }> };
-      if (!(snap.expires_at > now)) continue;
-      for (const it of snap.items) {
-        const cost = toCents(it.unit_price);
-        if (it.currency !== currency || !Number.isFinite(cost) || it.available_quantity <= 0) continue;
-        out.push({
-          provider: "file-import", connection: row.connection, source_ref: it.sku, sku: it.sku, name: it.name, unit: it.unit,
-          cost_cents: cost, currency: it.currency, available_quantity: it.available_quantity, minimum_quantity: it.minimum_quantity,
-          delivery_from: null, expires_at: snap.expires_at,
-        });
-      }
+      const snap = await fileSnapshot(env, tenantId, row.connection, row.sequence, currency);
+      if (!snap || !(snap.expires_at > now)) continue;
+      out.push(...snap.offers);
     }
   }
 

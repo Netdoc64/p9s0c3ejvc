@@ -15,11 +15,15 @@ const MAX_AUTO_CHAIN_STEPS = 20;
  * atomar im selben D1-Batch wie das UPDATE. Nach Save: Queue-Push für
  * sofortige Delivery (best-effort; Sweeper holt nach).
  */
-export async function runNextStep(env: Env, tenant_id: string, order_id: string, max_steps = MAX_AUTO_CHAIN_STEPS): Promise<{ doc: OrderDoc; etag: string; steps_executed: number }> {
+export async function runNextStep(env: Env, tenant_id: string, order_id: string, max_steps = MAX_AUTO_CHAIN_STEPS, known?: { doc: OrderDoc; etag: string }): Promise<{ doc: OrderDoc; etag: string; steps_executed: number }> {
   const db = (await import("../db/client")).getDb(env.DB);
 
   let chained = 0;
-  let result = await ordersRepo.requireById(db, tenant_id, order_id);
+  // `known`: soeben ANGELEGTER Auftrag (ordersRepo.create) — spart das erneute
+  // Lesen. Nur dafür: eine fremde Änderung ist ausgeschlossen, solange niemand
+  // außer diesem Aufruf die neue Auftrags-ID kennt.
+  let result = known && known.doc.meta.id === order_id && known.doc.meta.tenant_id === tenant_id
+    ? known : await ordersRepo.requireById(db, tenant_id, order_id);
   let doc = result.doc;
   let etag = result.etag;
 

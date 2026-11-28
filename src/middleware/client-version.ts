@@ -9,6 +9,28 @@ import { isVersionAtLeast } from "../services/version-cmp";
 const SUPPORTED_PLATFORMS = new Set(["ios", "android", "web"]);
 
 /**
+ * Mindestversion je (Tenant, Plattform) für 30 s je Isolat merken: vorher lief
+ * diese Abfrage vor JEDEM Kunden-Aufruf und war im Lasttest die häufigste auf
+ * D1 (docs/lasttest-2026-11.md). Eine neu gesetzte Mindestversion greift damit
+ * spätestens nach 30 s — sie ist ohnehin ein Ausrollschritt, kein Sofortriegel.
+ */
+const MIN_VERSION_TTL_MS = 30_000;
+type MinVersion = typeof client_min_versions.$inferSelect | null;
+const minVersionCache = new Map<string, { at: number; cfg: MinVersion }>();
+export function resetMinVersionCache(): void { minVersionCache.clear(); }
+
+async function minVersion(db: ReturnType<typeof getDb>, tenant_id: string, platform: string): Promise<MinVersion> {
+  const key = `${tenant_id}|${platform}`;
+  const hit = minVersionCache.get(key);
+  if (hit && Date.now() - hit.at < MIN_VERSION_TTL_MS) return hit.cfg;
+  const rows = await db.select().from(client_min_versions).where(and(eq(client_min_versions.tenant_id, tenant_id), eq(client_min_versions.platform, platform))).limit(1);
+  const cfg = rows[0] ?? null;
+  if (minVersionCache.size > 1000) minVersionCache.clear();
+  minVersionCache.set(key, { at: Date.now(), cfg });
+  return cfg;
+}
+
+/**
  * Pflicht für Customer-Routes:
  *   X-Client-Version: SemVer
  *   X-Client-Platform: ios|android|web
@@ -23,8 +45,7 @@ export const clientVersionGuard = (): MiddlewareHandler<AppContext> => async (c,
   if (!tenant_id) throw new CodedError("GH-AUTH-001");
 
   const db = getDb(c.env.DB);
-  const rows = await db.select().from(client_min_versions).where(and(eq(client_min_versions.tenant_id, tenant_id), eq(client_min_versions.platform, platform))).limit(1);
-  const cfg = rows[0];
+  const cfg = await minVersion(db, tenant_id, platform);
   if (!cfg) {
     // Kein min_version konfiguriert → durchlassen
     await next();

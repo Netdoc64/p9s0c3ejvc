@@ -48,19 +48,21 @@ function daysBetween(a: Date, b: Date): number {
 export async function fefoCheck(db: DB, params: FefoCheckParams): Promise<FefoCheckResult> {
   const onDate = params.on_date ? new Date(params.on_date) : new Date();
 
-  // Tenant min_shelf_life_days + Product perishable-Flag laden
-  const trow = (await db.select({ min: tenants.min_shelf_life_days }).from(tenants).where(eq(tenants.id, params.tenant_id)).limit(1))[0];
-  const minShelfDays = trow?.min ?? 3;
-  const prow = (await db.select({ perishable: products.is_perishable }).from(products).where(and(eq(products.id, params.sku_id), eq(products.tenant_id, params.tenant_id))).limit(1))[0];
-  const isPerishable = (prow?.perishable ?? 0) === 1;
-
-  // Aktive Batches sortiert nach mhd ASC (FEFO)
-  const batches = await db.select().from(stock_batches).where(and(
-    eq(stock_batches.tenant_id, params.tenant_id),
-    eq(stock_batches.warehouse_id, params.warehouse_id),
-    eq(stock_batches.sku_id, params.sku_id),
-    eq(stock_batches.status, "active"),
-  )).orderBy(asc(stock_batches.mhd));
+  // Tenant-Mindesthaltbarkeit, Verderblich-Flag und aktive Chargen (FEFO, mhd ASC)
+  // in EINEM D1-Aufruf: drei unabhängige Lesezugriffe, vorher nacheinander
+  // (docs/lasttest-2026-11.md).
+  const [trows, prows, batches] = await db.batch([
+    db.select({ min: tenants.min_shelf_life_days }).from(tenants).where(eq(tenants.id, params.tenant_id)).limit(1),
+    db.select({ perishable: products.is_perishable }).from(products).where(and(eq(products.id, params.sku_id), eq(products.tenant_id, params.tenant_id))).limit(1),
+    db.select().from(stock_batches).where(and(
+      eq(stock_batches.tenant_id, params.tenant_id),
+      eq(stock_batches.warehouse_id, params.warehouse_id),
+      eq(stock_batches.sku_id, params.sku_id),
+      eq(stock_batches.status, "active"),
+    )).orderBy(asc(stock_batches.mhd)),
+  ]);
+  const minShelfDays = trows[0]?.min ?? 3;
+  const isPerishable = (prows[0]?.perishable ?? 0) === 1;
 
   // Filter: bei perishable + mhd-set, brauchen min_shelf_life_days Restlaufzeit
   const eligible = batches.filter((b) => {

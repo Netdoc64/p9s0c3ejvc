@@ -145,8 +145,8 @@ export async function createDraft(
     gates_log: {},
     audit: {},
   };
-  await ordersRepo.create(db, doc);
-  const result = await runNextStep(env, s.tenant_id, order_id);
+  const created = await ordersRepo.create(db, doc);
+  const result = await runNextStep(env, s.tenant_id, order_id, undefined, created);
   return result.doc;
 }
 
