@@ -4,9 +4,9 @@
  * an `OPS_ALERT_EMAIL`. Kein Alarm wird je Takt wiederholt — eine Mail im
  * Viertelstundentakt liest niemand mehr.
  *
- * Bewusst NICHT hier (braucht Metriken, die nicht in D1 liegen): Fehlerbudget,
- * p99-Latenz, Anmeldefehler-Spitzen. Die bleiben in monitoring/alerts.json
- * als Ziel und gehören zu Workers Observability.
+ * Fehlerbudget, p99-Latenz und Anmeldefehler-Spitzen liegen nicht in D1: die
+ * kommen aus Workers Analytics Engine (./metrics-alarms.ts) und laufen durch
+ * denselben Mail-Kanal. Ohne ANALYTICS_API_TOKEN ist nur dieser Teil aus.
  *
  * Kein Alarmtext enthält Kundendaten oder Geheimnisse — nur Zähler, Job-Namen
  * und Tenant-IDs.
@@ -14,6 +14,7 @@
 import type { Env } from "../env";
 import { email } from "../auth/email";
 import { sha256Hex } from "../lib/crypto";
+import { evaluateMetrics, METRIC_ALARM_PREFIXES } from "./metrics-alarms";
 
 export interface Alarm { id: string; severity: "critical" | "warning"; text: string }
 
@@ -21,6 +22,16 @@ const H = 3_600_000;
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 
 export async function evaluate(env: Env): Promise<Alarm[]> {
+  return (await evaluateAll(env)).firing;
+}
+
+/** Alle Alarme; `metricsKnown: false`, wenn die Metrik-Abfrage scheiterte. */
+export async function evaluateAll(env: Env): Promise<{ firing: Alarm[]; metricsKnown: boolean }> {
+  const [d1, m] = await Promise.all([evaluateD1(env), evaluateMetrics(env)]);
+  return { firing: [...d1, ...m.alarms], metricsKnown: m.ok };
+}
+
+async function evaluateD1(env: Env): Promise<Alarm[]> {
   const out: Alarm[] = [];
   const q = async <T>(sql: string, ...b: unknown[]): Promise<T[]> => (await env.DB.prepare(sql).bind(...b).all<T>()).results ?? [];
 
@@ -65,9 +76,17 @@ export const STATE_KEY = "ops:alarms:v1";
 
 /** Alarmlage bewerten, mit der letzten vergleichen, bei Änderung melden. */
 export async function watch(env: Env): Promise<{ firing: Alarm[]; neu: Alarm[]; behoben: string[]; gemeldet: boolean }> {
-  const firing = await evaluate(env);
+  const { firing, metricsKnown } = await evaluateAll(env);
   let previous: Record<string, string> = {};
   try { previous = (await env.KV.get<Record<string, string>>(STATE_KEY, "json")) ?? {}; } catch { /* KV weg: alles gilt als neu */ }
+  // Metriken gerade unbekannt: was vorher aus Metriken offen war, bleibt offen
+  // statt fälschlich als behoben gemeldet zu werden.
+  if (!metricsKnown) {
+    const isMetric = (id: string) => METRIC_ALARM_PREFIXES.some((p) => id.startsWith(p));
+    for (const [id, text] of Object.entries(previous)) {
+      if (isMetric(id) && !firing.some((a) => a.id === id)) firing.push({ id, severity: id.endsWith("_critical") ? "critical" : "warning", text });
+    }
+  }
   const current = Object.fromEntries(firing.map((a) => [a.id, a.text]));
   const neu = firing.filter((a) => !(a.id in previous));
   const behoben = Object.keys(previous).filter((id) => !(id in current));

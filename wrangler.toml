@@ -89,7 +89,13 @@ enabled = true
 
 [env.staging]
 # `vars` erbt NICHT vom Top-Level — WORKER_VERSION muss hier mit stehen.
-vars = { ENVIRONMENT = "staging", WORKER_VERSION = "0.1.0" }
+vars = { ENVIRONMENT = "staging", WORKER_VERSION = "0.1.0", ANALYTICS_DATASET = "grosshandel_metrics_staging" }
+
+# Workers Analytics Engine: ein Datenpunkt je Anfrage (src/observability/analytics.ts),
+# ausgewertet vom Betriebs-Wächter über die SQL-API (src/ops/metrics-alarms.ts).
+[[env.staging.analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "grosshandel_metrics_staging"
 
 [[env.staging.d1_databases]]
 binding = "DB"
@@ -138,7 +144,11 @@ name = "RETURNS_DO"
 class_name = "ReturnsDO"
 
 [env.production]
-vars = { ENVIRONMENT = "production", WORKER_VERSION = "0.1.0", CUSTOMER_APP_ORIGINS = "https://grosshandel-app.pages.dev", STAFF_APP_ORIGINS = "https://grosshandel-admin.pages.dev" }
+vars = { ENVIRONMENT = "production", WORKER_VERSION = "0.1.0", ANALYTICS_DATASET = "grosshandel_metrics_production", CUSTOMER_APP_ORIGINS = "https://grosshandel-app.pages.dev", STAFF_APP_ORIGINS = "https://grosshandel-admin.pages.dev" }
+
+[[env.production.analytics_engine_datasets]]
+binding = "METRICS"
+dataset = "grosshandel_metrics_production"
 
 [[env.production.d1_databases]]
 binding = "DB"

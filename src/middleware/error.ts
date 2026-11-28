@@ -4,6 +4,9 @@ import { errorToProblem } from "../errors/problem-json";
 
 export const errorHandler: ErrorHandler<AppContext> = (err, c) => {
   const problem = errorToProblem(err, c.var.request_id, c.env);
+  // Der Logger sieht den Fehler nicht als Ausnahme (onError fängt ihn vorher);
+  // über die Variable kommt der Code trotzdem in Log und Datenpunkt.
+  c.set("error_code", problem.code);
   const headers: Record<string, string> = {
     "Content-Type": "application/problem+json",
     "X-Request-Id": c.var.request_id,

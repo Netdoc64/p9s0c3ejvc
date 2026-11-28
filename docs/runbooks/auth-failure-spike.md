@@ -1,6 +1,10 @@
 # Runbook — Auth-Failure Spike
 
+**Quelle:** Analytics-Engine-Datenpunkte (Binding `METRICS`, Schema in `src/observability/analytics.ts`), ausgewertet alle 15 min vom Betriebs-Wächter (`src/ops/metrics-alarms.ts`), Mail an `OPS_ALERT_EMAIL` nur bei Änderung. Braucht `ANALYTICS_API_TOKEN` + `ANALYTICS_ACCOUNT_ID`. Schwellen und Mindestmengen: `THRESHOLDS` dort.
+
 **Trigger:** `rate(GH-AUTH-* per tenant_id over 5m) > 10x baseline`
+
+Anmeldefehler vor der Zuordnung zu einem Tenant (unbekannter Schlüssel, fehlender Token) landen im Eimer `-` und melden als „ohne erkannten Tenant“.
 
 ## Klassifikation
 

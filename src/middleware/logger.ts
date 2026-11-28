@@ -2,6 +2,7 @@ import type { MiddlewareHandler } from "hono";
 import type { AppContext } from "../env";
 import { redactPii } from "../observability/pii";
 import { counter, histogram } from "../observability/metrics";
+import { writeHttpPoint } from "../observability/analytics";
 import { ERROR_CATALOG, type ErrorCode } from "../errors/catalog";
 
 export const logger = (): MiddlewareHandler<AppContext> => async (c, next) => {
@@ -24,6 +25,7 @@ export const logger = (): MiddlewareHandler<AppContext> => async (c, next) => {
     throw err;
   } finally {
     const duration_ms = Math.round(performance.now() - start);
+    errorCode ??= c.var.error_code;
     const tenant_id = c.var.tenant_id;
     const customer_id = c.var.customer_id;
     const status = inferredStatus ?? c.res?.status;
@@ -53,6 +55,14 @@ export const logger = (): MiddlewareHandler<AppContext> => async (c, next) => {
     if (status !== undefined && shouldEmit) {
       counter("http.requests", 1, { route, status, error_code: errorCode ?? "" });
       histogram("http.duration_ms", duration_ms, { route, bucket: status >= 500 ? "5xx" : status >= 400 ? "4xx" : "2xx" });
+    }
+    // Analytics Engine: jede Anfrage außer /health (deren 1-%-Sample würde die
+    // Fehlerquote verzerren). Route nur als Vorlage, nie der rohe Pfad.
+    if (status !== undefined && !isHealth) {
+      writeHttpPoint(c.env?.METRICS, {
+        route: `${c.req.method} ${c.req.routePath ?? "?"}`,
+        status, duration_ms, tenant_id, ...(errorCode ? { error_code: errorCode } : {}),
+      });
     }
   }
 };

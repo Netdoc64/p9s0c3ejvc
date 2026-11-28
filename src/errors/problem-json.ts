@@ -34,6 +34,7 @@ export function toProblem(
 export function problemResponse(c: Context<AppContext>, code: ErrorCode, extra?: Record<string, unknown>): Response {
   const request_id = c.var.request_id;
   const problem = toProblem(code, request_id, extra);
+  c.set("error_code", code);
   return new Response(JSON.stringify(problem), {
     status: problem.status,
     headers: { "Content-Type": "application/problem+json" },

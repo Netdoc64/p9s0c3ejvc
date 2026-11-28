@@ -42,6 +42,17 @@ export interface Env {
   MODULE_KEK?: string;
   // Empfänger der Betriebsalarme (ops-watch). Fehlt er, wird nur protokolliert.
   OPS_ALERT_EMAIL?: string;
+
+  // Workers Analytics Engine: Datenpunkte je Anfrage (Logger) und ihre
+  // Auswertung im Betriebs-Wächter über die SQL-API. Fehlt Token oder Konto,
+  // ist nur der Metrik-Teil des Wächters aus; geschrieben wird trotzdem.
+  METRICS?: import("./observability/analytics").MetricsDataset;
+  /** Dataset-Name des Bindings METRICS (wrangler.toml, je Umgebung). */
+  ANALYTICS_DATASET?: string;
+  /** Cloudflare-API-Token nur mit „Account Analytics: Read“ (Business Manager). */
+  ANALYTICS_API_TOKEN?: string;
+  /** Konto, dessen Analytics-Engine-Daten gelesen werden (Business Manager, nicht im Repo). */
+  ANALYTICS_ACCOUNT_ID?: string;
 }
 
 export interface OutboxMessage {
@@ -79,4 +90,6 @@ export interface AppVariables {
   staff_role?: "owner" | "staff";
   /** Scope des API-Keys (`full` | `read`); bei Mitarbeiter-Token leer. */
   api_key_scope?: string;
+  /** Fehlercode der Antwort, gesetzt vom errorHandler/problemResponse (für Logger und Metriken). */
+  error_code?: string;
 }

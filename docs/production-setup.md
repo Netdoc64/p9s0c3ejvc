@@ -101,6 +101,8 @@ braucht; optional sind die Lieferanten-Anbindungen.
 | `FLEUROP_NL_CONNECTIONS` | nein | Variable | Lieferanten-Anbindung |
 | `FSN_CONNECTIONS` | nein | Variable | Lieferanten-Anbindung |
 | `OPS_ALERT_EMAIL` | empfohlen | Secret | Empfänger der Betriebsalarme (Job `ops-watch`, alle 15 min): pausierte Jobs, altes Backup, Outbox-Stau, Lieferanten-Modulfehler, Einkaufsaufgaben. Gemeldet wird nur bei Änderung. Ohne Wert nur Protokoll; Lage jederzeit unter `GET /admin/ops/alarms` |
+| `ANALYTICS_API_TOKEN` | empfohlen | Secret | Cloudflare-API-Token **nur** mit „Account › Account Analytics › Read“ für dieses Konto. Damit wertet `ops-watch` die Analytics-Engine-Datenpunkte aus: Fehlerbudget (5xx-Burn-Rate), p99 für `/v1/orders/*`, Anmeldefehler-Spitzen je Tenant. Ohne Wert ist nur dieser Teil aus. Vom Business Manager verteilt |
+| `ANALYTICS_ACCOUNT_ID` | mit `ANALYTICS_API_TOKEN` | Secret | Konto-ID für die SQL-API (nicht im Repo). Vom Business Manager verteilt |
 | `MODULE_KEK` | ja, sobald Händler Zugänge selbst pflegen | Secret | Hauptschlüssel (64 Hex) für die verschlüsselten Modul-Zugänge; vom Business Manager gewürfelt. Wechsel macht gespeicherte Zugänge unlesbar |
 | `ADMIN_API_KEY` | nein | Secret | Schlüssel für `/admin/*` (nur der Schlüsselspeicher ruft das). Fehlt er, sind die Admin-Endpunkte aus (503), nicht offen. Mindestens 32 Zeichen |
 
