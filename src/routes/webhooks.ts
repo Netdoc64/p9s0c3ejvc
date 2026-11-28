@@ -41,6 +41,7 @@ webhooksRoutes.post("/", ownerOnly(), async (c) => {
     signing_secret,
     active: 1,
     description: parsed.data.description ?? null,
+    created_by: c.var.api_key_id ?? null,
     created_at: now,
     updated_at: now,
   });
@@ -52,7 +53,7 @@ webhooksRoutes.get("/", async (c) => {
   if (!tenant_id) throw new CodedError("GH-AUTH-001");
   const db = getDb(c.env.DB);
   const rows = await db.select().from(webhook_subscriptions).where(and(eq(webhook_subscriptions.tenant_id, tenant_id), isNull(webhook_subscriptions.deleted_at)));
-  return c.json({ items: rows.map((r) => ({ id: r.id, url: r.url, topic_filter: r.topic_filter, active: r.active === 1, description: r.description, created_at: r.created_at })) });
+  return c.json({ items: rows.map((r) => ({ id: r.id, url: r.url, topic_filter: r.topic_filter, active: r.active === 1, description: r.description, created_by: r.created_by, created_at: r.created_at })) });
 });
 
 webhooksRoutes.delete("/:id", ownerOnly(), async (c) => {
