@@ -20,7 +20,12 @@ import { KIND_HTTP, NO_TENANT } from "../observability/analytics";
 import type { Alarm } from "./watch";
 
 /** Präfixe der Alarm-IDs, die aus Metriken stammen (für „Lage unbekannt“). */
-export const METRIC_ALARM_PREFIXES = ["api_availability_burn_", "p99_latency_breach", "auth_failure_spike:", "metrics_unavailable"] as const;
+export const METRIC_ALARM_PREFIXES: readonly string[] = [
+  "api_availability_burn_",
+  "p99_latency_breach",
+  "auth_failure_spike:",
+  "metrics_unavailable",
+];
 
 export const THRESHOLDS = {
   burnCritical: getSLO("api_availability_30d")?.alert_at_burn_rate.critical ?? 14.4,

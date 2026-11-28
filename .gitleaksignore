@@ -1,0 +1,2 @@
+# Fehlalarm generic-api-key: Liste von Alarm-ID-Praefixen, kein Schluessel (PR #67).
+0d01e8088345e9f5dd0422f008a11f4b6d620c96:src/ops/metrics-alarms.ts:generic-api-key:23
