@@ -21,6 +21,12 @@ export const backupDailyJob: CronJob = {
       throw err;
     }
     console.log(JSON.stringify({ event: "backup.snapshot", ...result }));
+    // Ein Tabellenfehler bricht die Sicherung nicht ab (die übrigen Tabellen
+    // sind trotzdem wertvoll), darf aber nicht still bleiben.
+    if (result.failed_tables.length > 0) {
+      counter("backup.table_failed", result.failed_tables.length);
+      console.error(JSON.stringify({ event: "backup.incomplete", failed_tables: result.failed_tables }));
+    }
     // DSGVO 30d-Retention (#P-007). Best-effort.
     try {
       const purge = await purgeOldBackups(env);
