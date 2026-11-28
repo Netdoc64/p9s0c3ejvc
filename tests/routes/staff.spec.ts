@@ -146,6 +146,30 @@ describe("Review-Funde: Rechte", () => {
     expect((await SELF.fetch(`${BASE}/v1/dsgvo/pseudonymize-customer`, { method: "POST", headers: h, body: JSON.stringify({ customer_id: "cust_x" }) })).status).toBe(403);
   });
 
+  it("Webhook merkt sich den Ersteller; beim Sperren sieht der Inhaber dessen Webhooks", async () => {
+    await addViaAdmin("chef@firma.example");
+    const owner = await login("chef@firma.example");
+    const add = await SELF.fetch(`${BASE}/v1/staff`, { method: "POST", headers: { ...bearer(owner), "Content-Type": "application/json" }, body: JSON.stringify({ email: "zweit@firma.example", role: "owner" }) });
+    const zweitId = ((await add.json()) as { id: string }).id;
+    const zweit = await login("zweit@firma.example");
+    const wh = await SELF.fetch(`${BASE}/v1/webhooks`, { method: "POST", headers: { ...bearer(zweit), "Content-Type": "application/json" }, body: JSON.stringify({ url: "https://hooks.example.com/x" }) });
+    expect(wh.status).toBe(201);
+    const whId = ((await wh.json()) as { id: string }).id;
+
+    const list = (await (await SELF.fetch(`${BASE}/v1/webhooks`, { headers: bearer(owner) })).json()) as { items: Array<{ id: string; created_by: string }> };
+    expect(list.items.find((i) => i.id === whId)?.created_by).toBe(`staff:${zweitId}`);
+
+    expect((await SELF.fetch(`${BASE}/v1/staff/${zweitId}`, { method: "DELETE", headers: bearer(owner) })).status).toBe(204);
+    const seine = await SELF.fetch(`${BASE}/v1/staff/${zweitId}/webhooks`, { headers: bearer(owner) });
+    expect(seine.status).toBe(200);
+    expect(((await seine.json()) as { items: Array<{ id: string }> }).items.map((i) => i.id)).toEqual([whId]);
+
+    await SELF.fetch(`${BASE}/v1/webhooks/${whId}`, { method: "DELETE", headers: bearer(owner) });
+    expect(((await (await SELF.fetch(`${BASE}/v1/staff/${zweitId}/webhooks`, { headers: bearer(owner) })).json()) as { items: unknown[] }).items).toEqual([]);
+    expect((await SELF.fetch(`${BASE}/v1/staff/stf_gibtsnicht/webhooks`, { headers: bearer(owner) })).status).toBe(404);
+    await env.DB.prepare("DELETE FROM webhook_subscriptions").run();
+  });
+
   it("höchstens 5 Codes je Mitarbeiter in 15 Minuten", async () => {
     await addViaAdmin("chef@firma.example");
     const { requestStaffCode: req } = await import("../../src/auth/staff");

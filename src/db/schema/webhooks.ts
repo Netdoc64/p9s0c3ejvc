@@ -31,6 +31,8 @@ export const webhook_subscriptions = sqliteTable(
     signing_secret: text("signing_secret").notNull(),
     active: integer("active").notNull().default(1),
     description: text("description"),
+    /** `staff:<id>` oder API-Key-Id; aelter als 0031: NULL. */
+    created_by: text("created_by"),
     created_at: text("created_at").notNull(),
     updated_at: text("updated_at").notNull(),
     deleted_at: text("deleted_at"),

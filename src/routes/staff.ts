@@ -81,6 +81,18 @@ staffRoutes.post("/", ownerOnly(), async (c) => {
   return c.json(await addStaff(c.env, c.var.tenant_id as string, parsed.data.email, parsed.data.role), 201);
 });
 
+// Vor oder nach dem Sperren: welche aktiven Webhooks hat diese Person angelegt? Ein Webhook leitet
+// Bestelldaten weiter und laeuft nach dem Sperren weiter — der Inhaber entscheidet, ob er bleibt.
+staffRoutes.get("/:id/webhooks", ownerOnly(), async (c) => {
+  const id = c.req.param("id");
+  const staff = await c.env.DB.prepare("SELECT id FROM staff_users WHERE id = ? AND tenant_id = ?").bind(id, c.var.tenant_id).first();
+  if (!staff) throw new CodedError("GH-TENANT-001");
+  const rows = await c.env.DB.prepare(`SELECT id, url, topic_filter, description, created_at FROM webhook_subscriptions
+      WHERE tenant_id = ? AND created_by = ? AND deleted_at IS NULL AND active = 1 ORDER BY created_at`)
+    .bind(c.var.tenant_id, `staff:${id}`).all();
+  return c.json({ items: rows.results ?? [] });
+});
+
 staffRoutes.delete("/:id", ownerOnly(), async (c) => {
   const id = c.req.param("id");
   if (id === c.var.staff_id) throw new CodedError("GH-STAFF-002");

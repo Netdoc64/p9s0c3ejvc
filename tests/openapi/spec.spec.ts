@@ -91,6 +91,7 @@ describe("OpenAPI 3.1 spec", () => {
       "/v1/staff",
       "/v1/staff/me",
       "/v1/staff/{id}",
+      "/v1/staff/{id}/webhooks",
       "/v1/stock/state",
       "/v1/stock/batches",
       "/v1/orders",

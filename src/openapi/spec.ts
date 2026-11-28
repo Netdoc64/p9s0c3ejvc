@@ -669,6 +669,18 @@ paths["/v1/staff/{id}"] = {
   },
 };
 
+paths["/v1/staff/{id}/webhooks"] = {
+  get: {
+    tags: ["staff"], security: TENANT_AUTH, summary: "Aktive Webhooks, die dieser Mitarbeiter angelegt hat (nur Inhaber)", operationId: "listStaffWebhooks",
+    description: "Sperren beendet keine Webhooks. Das Dashboard zeigt diese Liste beim Sperren, damit der Inhaber sie bewusst behaelt oder loescht. Webhooks von vor Migration 0031 haben keinen Ersteller und erscheinen hier nicht.",
+    parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", pattern: "^stf_" } }],
+    responses: {
+      200: { description: "Liste", content: { "application/json": { schema: { type: "object", properties: { items: { type: "array", items: { type: "object", properties: { id: { type: "string" }, url: { type: "string" }, topic_filter: { type: "string" }, description: { type: "string", nullable: true }, created_at: { type: "string" } } } } } } } } },
+      403: PROBLEM_RESPONSE("GH-AUTH-004: nur Inhaber"), 404: PROBLEM_RESPONSE("Nicht gefunden"),
+    },
+  },
+};
+
 paths["/v1/stock/overview"] = {
   get: {
     tags: ["stock"], security: TENANT_AUTH,
@@ -1100,6 +1112,7 @@ paths["/v1/webhooks"] = {
   get: {
     tags: ["webhooks"], security: TENANT_AUTH,
     summary: "Webhook-Subscriptions listen", operationId: "listWebhooks",
+    description: "created_by: `staff:<id>` (Mitarbeiter) oder API-Key-Id; leer bei aelteren Eintraegen.",
     responses: { 200: { description: "Liste", content: { "application/json": { schema: { type: "object", properties: { items: { type: "array" } } } } } } },
   },
 };
