@@ -93,7 +93,7 @@ Unter 1 s p95 bringen das nur Umbauten im Bestell- und Geldweg. Die gehören in 
 
 ```
 tsx scripts/seed-load.ts --remote --env staging --out <außerhalb-des-repos>/load-tenant.json
-GROSSHANDEL_BASE_URL=<staging> LOAD_TENANT_FILE=<…>/load-tenant.json tsx scripts/load-hot-paths.ts prepare
+GROSSHANDEL_BASE_URL=<staging> LOAD_TENANT_JSON="$(cat <…>/load-tenant.json)" tsx scripts/load-hot-paths.ts prepare
 LOAD_THINK_MS=1000 … tsx scripts/load-hot-paths.ts run          # Ziel-Profil
 LOAD_THINK_MS=0    … tsx scripts/load-hot-paths.ts run          # Stress-Profil
 tsx scripts/seed-load.ts --remote --env staging --drop           # D1 aufräumen

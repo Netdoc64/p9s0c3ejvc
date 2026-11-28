@@ -4,8 +4,8 @@
  *   tsx scripts/load-hot-paths.ts prepare   Eigenbestand buchen, Quellenmix rechnen
  *   tsx scripts/load-hot-paths.ts run [weg…] je Weg getrennt messen
  *
- * Erfordert GROSSHANDEL_BASE_URL und LOAD_TENANT_FILE (die --out-Datei von
- * seed-load.ts). Optional: LOAD_CONCURRENCY=20, LOAD_SECONDS=30, LOAD_THINK_MS=0,
+ * Erfordert GROSSHANDEL_BASE_URL und LOAD_TENANT_JSON (INHALT der --out-Datei
+ * von seed-load.ts, z. B. PowerShell: $env:LOAD_TENANT_JSON = Get-Content <datei> -Raw). Optional: LOAD_CONCURRENCY=20, LOAD_SECONDS=30, LOAD_THINK_MS=0,
  * LOAD_JSON=<datei>.
  *
  * Jeder Weg läuft für sich mit fester Parallelität (Kunden-Wege verteilen sich
@@ -14,12 +14,12 @@
  * des TEST-Tenants signiert; für echte Tenants gibt es dieses Secret nicht.
  */
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 
 const baseUrl = process.env.GROSSHANDEL_BASE_URL ?? "http://127.0.0.1:8787";
-const file = process.env.LOAD_TENANT_FILE;
-if (!file) { console.error("LOAD_TENANT_FILE fehlt (Ausgabe von seed-load.ts --out)."); process.exit(1); }
-const T = JSON.parse(readFileSync(file, "utf-8")) as { tenant_id: string; warehouse_id: string; api_key: string; hmac_secret: string; jwt_secret: string; products: number; customers: number };
+const raw = process.env.LOAD_TENANT_JSON;
+if (!raw) { console.error("LOAD_TENANT_JSON fehlt (Inhalt der Ausgabe von seed-load.ts --out)."); process.exit(1); }
+const T = JSON.parse(raw) as { tenant_id: string; warehouse_id: string; api_key: string; hmac_secret: string; jwt_secret: string; products: number; customers: number };
 const C = Number(process.env.LOAD_CONCURRENCY ?? 20);
 const SECONDS = Number(process.env.LOAD_SECONDS ?? 30);
 // 0 = Stress (jeder virtuelle Kunde feuert sofort wieder); >0 = Denkpause in ms.

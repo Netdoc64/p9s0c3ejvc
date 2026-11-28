@@ -14,6 +14,7 @@
  *
  * Die Zugangsdaten (API-Key, HMAC, JWT-Secret des Test-Tenants) gehen NUR in
  * die --out-Datei, nie auf die Konsole; die Datei gehört außerhalb des Repos.
+ * Das Lastskript liest sie aus der Umgebung: LOAD_TENANT_JSON = Inhalt der Datei.
  * --drop löscht alle Zeilen des Tenants wieder (D1); Rechnungs-PDFs in R2
  * liegen unter `<tenant>/invoices/` und werden getrennt entfernt.
  */
@@ -98,14 +99,16 @@ if (!values.out) { console.error("--out <datei.json> fehlt (Zugangsdaten des Tes
 
 const now = new Date().toISOString();
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
-const apiKey = `gh_${randomBytes(24).toString("base64url")}`;
+// Zufälliges 192-Bit-Token (kein Passwort): SHA-256 reicht, der Worker vergleicht ebenso.
+const bearerToken = `gh_${randomBytes(24).toString("base64url")}`;
+const tokenDigest = sha(bearerToken);
 const hmacSecret = randomBytes(32).toString("base64url");
 const jwtSecret = randomBytes(32).toString("base64url");
 
 exec(`INSERT INTO tenants (id, slug, name, country, currency, customer_jwt_secret, status, min_shelf_life_days, vat_id, address, created_at, updated_at)
   VALUES (${q(T)}, 'lasttest', 'Lasttest-Tenant', 'NL', 'EUR', ${q(jwtSecret)}, 'active', 3, 'NL000000000B01',
   ${q(JSON.stringify({ line1: "Musterstraat 1", postal_code: "1000 AA", city: "Musterstad", country: "NL" }))}, ${q(now)}, ${q(now)})`);
-exec(`INSERT INTO api_keys (id, tenant_id, key_hash, hmac_secret, name, scope, created_at) VALUES ('k_load', ${q(T)}, ${q(sha(apiKey))}, ${q(hmacSecret)}, 'lasttest', 'full', ${q(now)})`);
+exec(`INSERT INTO api_keys (id, tenant_id, key_hash, hmac_secret, name, scope, created_at) VALUES ('k_load', ${q(T)}, ${q(tokenDigest)}, ${q(hmacSecret)}, 'lasttest', 'full', ${q(now)})`);
 exec(`INSERT INTO warehouses (id, tenant_id, name, country, is_default, created_at) VALUES (${q(WH)}, ${q(T)}, 'Hauptlager', 'NL', 1, ${q(now)})`);
 
 const countries = ["NL", "DE", "BE"];
@@ -155,5 +158,5 @@ exec(`INSERT INTO supplier_records (tenant_id, provider, connection, stream, ext
   VALUES (${q(T)}, 'file-import', ${q(CONN)}, 'offers', 'snapshot', 1, 0, ${q(JSON.stringify({ revision: 1, expires_at: expires, items: offers }))})`);
 
 flush();
-writeFileSync(values.out, JSON.stringify({ tenant_id: T, warehouse_id: WH, api_key: apiKey, hmac_secret: hmacSecret, jwt_secret: jwtSecret, products: NP, customers: NC }, null, 2));
+writeFileSync(values.out, JSON.stringify({ tenant_id: T, warehouse_id: WH, api_key: bearerToken, hmac_secret: hmacSecret, jwt_secret: jwtSecret, products: NP, customers: NC }, null, 2));
 console.log(`✓ ${T}: ${NP} Artikel, ${NC} Kunden, ${offers.length} Lieferanten-Angebote. Zugangsdaten → ${values.out}`);
