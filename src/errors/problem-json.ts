@@ -50,8 +50,11 @@ export function errorToProblem(err: unknown, request_id: string, env?: { ENVIRON
   if (isProd) {
     return toProblem("GH-INFRA-002", request_id);
   }
+  // Drizzle verpackt den D1-Fehler: die eigentliche Ursache (z. B. „D1 DB is
+  // overloaded“) steht in err.cause, die äußere Meldung ist nur das SQL.
+  const inner = err instanceof Error && err.cause instanceof Error ? ` ← ${err.cause.message}` : "";
   return toProblem("GH-INFRA-002", request_id, {
-    cause: err instanceof Error ? err.message : String(err),
+    cause: err instanceof Error ? `${err.message}${inner}` : String(err),
   });
 }
 

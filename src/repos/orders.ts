@@ -90,9 +90,16 @@ export async function create(db: DB, doc: OrderDoc): Promise<{ doc: OrderDoc; et
 }
 
 export async function findById(db: DB, tenant_id: string, id: string): Promise<{ doc: OrderDoc; etag: string } | null> {
-  const orderRow = (await db.select().from(orders).where(and(eq(orders.id, id), eq(orders.tenant_id, tenant_id))).limit(1))[0];
+  // Auftrag und Positionen in EINEM D1-Aufruf (Batch = ein konsistenter Stand;
+  // vorher zwei Rundreisen nacheinander, je Orchestrator-Schritt mehrfach,
+  // docs/lasttest-2026-11.md). Positionen ohne passenden Auftrag des Tenants
+  // werden verworfen — der Tenant-Filter am Auftrag bleibt die Schranke.
+  const [orderRows, lineRows] = await db.batch([
+    db.select().from(orders).where(and(eq(orders.id, id), eq(orders.tenant_id, tenant_id))).limit(1),
+    db.select().from(order_lines).where(eq(order_lines.order_id, id)),
+  ]);
+  const orderRow = orderRows[0];
   if (!orderRow) return null;
-  const lineRows = await db.select().from(order_lines).where(eq(order_lines.order_id, id));
   const doc = rowToDoc(orderRow, lineRows);
   return { doc, etag: orderRow.etag };
 }

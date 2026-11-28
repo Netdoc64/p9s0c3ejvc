@@ -33,9 +33,25 @@ export function key(p: { tenant_id: string; warehouse_id: string; sku_id: string
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyStub = any;
 
+/**
+ * Bestandsobjekte, deren Scope dieses Isolat schon gesetzt hat. Der Scope ist
+ * eine reine Funktion des Objektnamens (key(p)) und bleibt im DO-Speicher
+ * stehen (auch /rebuild schreibt ihn mit) — ein zweites Setzen ändert nichts,
+ * kostete aber je Bestandsaufruf eine DO-Rundreise samt storage.put
+ * (docs/lasttest-2026-11.md). Begrenzt, damit das Isolat nicht wächst.
+ */
+const scoped = new Set<string>();
+const SCOPED_MAX = 10_000;
+
 async function ensureScope(stub: AnyStub, p: { tenant_id: string; warehouse_id: string; sku_id: string }): Promise<void> {
+  const k = key(p);
+  if (scoped.has(k)) return;
   const res = await stub.fetch("https://stock.local/scope", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) });
   await res.arrayBuffer(); // Antwort vollständig lesen, sonst bleibt die DO-Verbindung offen (Storage-Isolation der Tests)
+  if (res.ok) {
+    if (scoped.size >= SCOPED_MAX) scoped.clear();
+    scoped.add(k);
+  }
 }
 
 async function fetchDo(stub: AnyStub, path: string, body: unknown): Promise<{ status: number; json: unknown }> {
@@ -76,8 +92,11 @@ export async function release(env: Env, p: CommitParams): Promise<void> {
 }
 
 export async function getAvailable(env: Env, p: { tenant_id: string; warehouse_id: string; sku_id: string }): Promise<{ available: number; reserved: number }> {
+  // Nur lesen: KEIN ensureScope. Der Scope dient allein dem Bewegungs-Audit und
+  // wird von jedem schreibenden Aufruf (reserve/adjust/commit/…) gesetzt. Hier
+  // kostete er je Artikel einen zweiten DO-Aufruf samt storage.put — der
+  // Katalog liest bis zu 50 Artikel je Seite (docs/lasttest-2026-11.md).
   const stub = env.STOCK_DO.get(env.STOCK_DO.idFromName(key(p)));
-  await ensureScope(stub, p);
   const res = await stub.fetch("https://stock.local/state");
   const json = (await res.json()) as { available: number; reserved: number };
   return json;

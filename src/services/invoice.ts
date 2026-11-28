@@ -22,14 +22,22 @@ export interface GenerateOptions {
 export async function generateForOrder(env: Env, opts: GenerateOptions): Promise<{ id: string; r2_key: string; invoice_number: string }> {
   const db = getDb(env.DB);
   // Idempotenz: existierende Invoice für (tenant_id, order_id)? Tenant-Filter (#T-003).
-  const existing = (await db.select().from(invoices).where(and(eq(invoices.order_id, opts.order_id), eq(invoices.tenant_id, opts.tenant_id))).limit(1))[0];
+  // Die drei Lesezugriffe hängen nicht voneinander ab: gleichzeitig statt
+  // nacheinander (docs/lasttest-2026-11.md). Ausgewertet wird in der alten
+  // Reihenfolge — eine vorhandene Rechnung gewinnt vor jedem Fehler.
+  const [existingRows, found, tenantRows] = await Promise.all([
+    db.select().from(invoices).where(and(eq(invoices.order_id, opts.order_id), eq(invoices.tenant_id, opts.tenant_id))).limit(1),
+    ordersRepo.findById(db, opts.tenant_id, opts.order_id),
+    // Tenant-Filter inkl. deleted_at-Check (#T-010)
+    db.select().from(tenants).where(and(eq(tenants.id, opts.tenant_id), isNull(tenants.deleted_at))).limit(1),
+  ]);
+  const existing = existingRows[0];
   if (existing) {
     return { id: existing.id, r2_key: existing.pdf_r2_key ?? "", invoice_number: existing.invoice_number };
   }
-
-  const order = await ordersRepo.requireById(db, opts.tenant_id, opts.order_id);
-  // Tenant-Filter inkl. deleted_at-Check (#T-010)
-  const tenant = (await db.select().from(tenants).where(and(eq(tenants.id, opts.tenant_id), isNull(tenants.deleted_at))).limit(1))[0];
+  if (!found) throw new CodedError("GH-ORDER-001");
+  const order = found;
+  const tenant = tenantRows[0];
   if (!tenant) throw new CodedError("GH-TENANT-001");
   // Pflichtangaben des Verkäufers (Art. 226 MwStSysRL). Fehlen sie, wird KEINE
   // Rechnung ausgestellt: eine fehlerhafte Rechnung mit lückenloser Nummer lässt

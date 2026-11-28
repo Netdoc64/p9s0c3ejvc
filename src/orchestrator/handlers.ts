@@ -73,6 +73,14 @@ function moveToHold(doc: OrderDoc, blocking: OrderDoc["issues"]["blocking"]): Or
 const resolveHandler: Handler = async (doc, { env, step, now }) => {
   const started = now;
   const db = getDb(env.DB);
+  // Kunde und Tenant sind für alle Zeilen dieselben: einmal laden statt je Zeile
+  // (zwei Abfragen je Position weniger, docs/lasttest-2026-11.md).
+  const { tenants } = await import("../db/schema/tenants");
+  const [customer, trow] = await Promise.all([
+    customersRepo.requireById(db, doc.meta.tenant_id, doc.customer_id),
+    db.select().from(tenants).where(and(eq(tenants.id, doc.meta.tenant_id), isNull(tenants.deleted_at))).limit(1).then((r) => r[0]),
+  ]);
+  if (!trow) throw new CodedError("GH-TENANT-001");
   const newLines = await Promise.all(doc.lines.map(async (line) => {
     const sku = await productsRepo.requireById(db, doc.meta.tenant_id, line.sku_id);
     const pricing = await resolvePricingFromDb(db, {
@@ -82,11 +90,6 @@ const resolveHandler: Handler = async (doc, { env, step, now }) => {
       qty: line.qty,
       on_date: now,
     });
-    const customer = await customersRepo.requireById(db, doc.meta.tenant_id, doc.customer_id);
-    // Tenant-Land via tenants-Tabelle laden
-    const { tenants } = await import("../db/schema/tenants");
-    const trow = (await db.select().from(tenants).where(and(eq(tenants.id, doc.meta.tenant_id), isNull(tenants.deleted_at))).limit(1))[0];
-    if (!trow) throw new CodedError("GH-TENANT-001");
     const tax = await resolveTaxFromDb(db, doc.meta.tenant_id, {
       tenant_country: trow.country,
       customer_country: customer.country,
@@ -178,14 +181,16 @@ const reserveStockHandler: Handler = async (doc, { env, step, now }) => {
   const fefoBlocking: Array<{ code: string; detail: string; line_no: number }> = [];
   // Positionen, die mangels eigenem Bestand aus einer Lieferanten-Quelle kommen (Quellenmix).
   const supplied = new Map<number, LineSource>();
-  for (const line of doc.lines) {
-    const fefo = await fefoCheck(db, {
-      tenant_id: doc.meta.tenant_id,
-      warehouse_id: whOf(line),
-      sku_id: line.sku_id,
-      qty: line.qty,
-      on_date: now,
-    });
+  // Nur lesend: alle Zeilen gleichzeitig prüfen, ausgewertet in Zeilenreihenfolge.
+  const fefoResults = await Promise.all(doc.lines.map((line) => fefoCheck(db, {
+    tenant_id: doc.meta.tenant_id,
+    warehouse_id: whOf(line),
+    sku_id: line.sku_id,
+    qty: line.qty,
+    on_date: now,
+  })));
+  for (const [i, line] of doc.lines.entries()) {
+    const fefo = fefoResults[i]!;
     fefoByLine.set(line.line_no, fefo);
     if (!fefo.ok && fefo.product_is_perishable) {
       const src = await sourceForLine(env, doc.meta.tenant_id, line.sku_id, line.qty);
@@ -203,10 +208,43 @@ const reserveStockHandler: Handler = async (doc, { env, step, now }) => {
     return { doc: held, blocked: true };
   }
 
-  // Phase 2: reservieren. Reicht der Bestand nicht, alles bisher Reservierte freigeben.
+  // Phase 2: reservieren — alle Zeilen GLEICHZEITIG (jede Zeile ist ein eigenes
+  // Bestandsobjekt; nacheinander kostete das je Zeile ~4 Rundreisen, im
+  // Lasttest der größte Posten beim Anlegen, docs/lasttest-2026-11.md).
+  // Ausgewertet wird danach in Zeilenreihenfolge und wie bisher alles oder
+  // nichts: fehlt Bestand ohne Lieferanten-Ersatz, wird JEDE erfolgte
+  // Reservierung dieses Auftrags freigegeben.
+  type Attempt = { ok: true; reservation_id: string } | { ok: false; short: boolean; err: unknown } | null;
+  const attempts: Attempt[] = await Promise.all(doc.lines.map(async (line): Promise<Attempt> => {
+    if (supplied.has(line.line_no)) return null;
+    try {
+      const r = await stockSvc.reserve(env, {
+        tenant_id: doc.meta.tenant_id,
+        warehouse_id: whOf(line),
+        sku_id: line.sku_id,
+        qty: line.qty,
+        ttl_sec: 7200,
+        idempotency_key: `${doc.meta.id}:${line.line_no}`,
+        customer_id: doc.customer_id,
+      });
+      return { ok: true, reservation_id: r.reservation_id };
+    } catch (err) {
+      return { ok: false, short: err instanceof CodedError && err.code === "GH-STOCK-001", err };
+    }
+  }));
+  const releaseAll = async () => {
+    await Promise.all(doc.lines.map(async (line, i) => {
+      const a = attempts[i];
+      if (!a?.ok) return;
+      await stockSvc.release(env, { tenant_id: doc.meta.tenant_id, warehouse_id: whOf(line), sku_id: line.sku_id, reservation_id: a.reservation_id });
+    }));
+  };
+  const hard = attempts.find((a): a is { ok: false; short: false; err: unknown } => !!a && !a.ok && !a.short);
+  if (hard) { await releaseAll(); throw hard.err; }
+
   const newLines: OrderDoc["lines"] = [];
   const fefoSummary: Array<{ line_no: number; perishable: boolean; eligible: number }> = [];
-  for (const line of doc.lines) {
+  for (const [i, line] of doc.lines.entries()) {
     const wh = whOf(line);
     const fefo = fefoByLine.get(line.line_no)!;
     fefoSummary.push({ line_no: line.line_no, perishable: fefo.product_is_perishable, eligible: fefo.total_eligible });
@@ -215,38 +253,24 @@ const reserveStockHandler: Handler = async (doc, { env, step, now }) => {
       newLines.push({ ...line, warehouse_id: wh, reservation_id: null, resolution: { ...line.resolution, sourcing: pre } });
       continue;
     }
-    let reservation;
-    try {
-      reservation = await stockSvc.reserve(env, {
-        tenant_id: doc.meta.tenant_id,
-        warehouse_id: wh,
-        sku_id: line.sku_id,
-        qty: line.qty,
-        ttl_sec: 7200,
-        idempotency_key: `${doc.meta.id}:${line.line_no}`,
-        customer_id: doc.customer_id,
-      });
-    } catch (err) {
-      if (!(err instanceof CodedError) || err.code !== "GH-STOCK-001") throw err;
+    const a = attempts[i]!;
+    if (!a.ok) {
       const src = await sourceForLine(env, doc.meta.tenant_id, line.sku_id, line.qty);
       if (src) {
         supplied.set(line.line_no, src);
         newLines.push({ ...line, warehouse_id: wh, reservation_id: null, resolution: { ...line.resolution, sourcing: src } });
         continue;
       }
-      for (const done of newLines) {
-        if (!done.reservation_id) continue;
-        await stockSvc.release(env, { tenant_id: doc.meta.tenant_id, warehouse_id: done.warehouse_id ?? wh, sku_id: done.sku_id, reservation_id: done.reservation_id });
-      }
+      await releaseAll();
       const blocking = [{ code: "GH-STOCK-001", detail: `${line.sku_id}: ${line.qty} angefordert, Bestand reicht nicht`, line_no: line.line_no }];
       let held = moveToHold(doc, blocking);
-      held = appendExecuted(held, step, now, new Date().toISOString(), "stock_insufficient", { released: newLines.length }, "GH-STOCK-001");
+      held = appendExecuted(held, step, now, new Date().toISOString(), "stock_insufficient", { released: attempts.filter((x) => x?.ok).length }, "GH-STOCK-001");
       return { doc: held, blocked: true };
     }
     newLines.push({
       ...line,
       warehouse_id: wh,
-      reservation_id: reservation.reservation_id,
+      reservation_id: a.reservation_id,
       resolution: { ...line.resolution, fefo_allocations: fefo.allocations },
     });
   }
@@ -282,18 +306,19 @@ const commitStockHandler: Handler = async (doc, { env, step, now }) => {
     held = appendExecuted(held, step, now, new Date().toISOString(), "supplier_source_gone", { lines: stale.length }, "GH-STOCK-001");
     return { doc: held, blocked: true };
   }
-  for (const line of doc.lines) {
-    if (lineSource(line)) continue;
-    if (!line.reservation_id) throw new CodedError("GH-STOCK-002", { line_no: line.line_no });
-    const wh = line.warehouse_id ?? "wh_default";
-    await stockSvc.commit(env, {
-      tenant_id: doc.meta.tenant_id,
-      warehouse_id: wh,
-      sku_id: line.sku_id,
-      reservation_id: line.reservation_id,
-      idempotency_key: `${doc.meta.id}:commit:${line.line_no}`,
-    });
-  }
+  const own = doc.lines.filter((line) => !lineSource(line));
+  const missing = own.find((line) => !line.reservation_id);
+  if (missing) throw new CodedError("GH-STOCK-002", { line_no: missing.line_no });
+  // Alle Zeilen gleichzeitig buchen (je Zeile ein eigenes Bestandsobjekt). Jede
+  // Buchung trägt ihren Idempotenz-Schlüssel: scheitert eine, bucht die
+  // Wiederholung des Schritts nur, was noch fehlt — wie vorher nacheinander.
+  await Promise.all(own.map((line) => stockSvc.commit(env, {
+    tenant_id: doc.meta.tenant_id,
+    warehouse_id: line.warehouse_id ?? "wh_default",
+    sku_id: line.sku_id,
+    reservation_id: line.reservation_id as string,
+    idempotency_key: `${doc.meta.id}:commit:${line.line_no}`,
+  })));
   const requests = await createPurchaseRequests(env, doc);
   let next = doc;
   if (doc.state.current === "awaiting_confirmation") {
