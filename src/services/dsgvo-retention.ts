@@ -42,6 +42,14 @@ export const RETENTION_DAYS = {
    * Zustellung, damit ein Empfänger Ausfälle noch nachfragen kann.
    */
   delivered_outbox_events: 30,
+  /**
+   * Unzustellbare Outbox-Ereignisse (status=dead_letter, samt Zustellprotokoll):
+   * 90 Tage ab Anlage — Zeit genug, eine kaputte Händler-Anbindung zu reparieren
+   * und nachzuliefern. Entscheidung des Betreibers vom 29.11.2026. Ab Anlage, weil
+   * dead_letter keinen eigenen Zeitstempel trägt; die Zustellversuche enden lange
+   * vor Ablauf der Frist.
+   */
+  dead_letter_outbox_events: 90,
 } as const;
 
 export type RetentionKey = keyof typeof RETENTION_DAYS;
@@ -57,6 +65,7 @@ function cutoff(now: Date, key: RetentionKey): string {
  */
 export async function purgeExpired(d1: D1Database, now = new Date()): Promise<PurgeCounts> {
   const deliveredCut = cutoff(now, "delivered_outbox_events");
+  const deadCut = cutoff(now, "dead_letter_outbox_events");
   const results = await d1.batch([
     d1.prepare("DELETE FROM auth_magic_link_tokens WHERE expires_at < ?").bind(cutoff(now, "customer_login_codes")),
     d1.prepare("DELETE FROM staff_login_codes WHERE expires_at < ?").bind(cutoff(now, "staff_login_codes")),
@@ -70,6 +79,10 @@ export async function purgeExpired(d1: D1Database, now = new Date()): Promise<Pu
       "DELETE FROM webhook_deliveries WHERE event_id IN (SELECT id FROM outbox_events WHERE status = 'delivered' AND delivered_at < ?)",
     ).bind(deliveredCut),
     d1.prepare("DELETE FROM outbox_events WHERE status = 'delivered' AND delivered_at < ?").bind(deliveredCut),
+    d1.prepare(
+      "DELETE FROM webhook_deliveries WHERE event_id IN (SELECT id FROM outbox_events WHERE status = 'dead_letter' AND created_at < ?)",
+    ).bind(deadCut),
+    d1.prepare("DELETE FROM outbox_events WHERE status = 'dead_letter' AND created_at < ?").bind(deadCut),
   ]);
   const n = (i: number) => results[i]?.meta.changes ?? 0;
   return {
@@ -79,5 +92,6 @@ export async function purgeExpired(d1: D1Database, now = new Date()): Promise<Pu
     refresh_token_families: n(3),
     cron_runs: n(4),
     delivered_outbox_events: n(6),
+    dead_letter_outbox_events: n(8),
   };
 }

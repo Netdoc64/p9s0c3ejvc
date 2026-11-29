@@ -20,6 +20,7 @@ Laufende), nicht ab Anlage.
 | Refresh-Token-Familien | `auth_refresh_tokens` | `refresh_token_families` | 30 | Ablauf des jüngsten Tokens der Familie | Replay-Erkennung braucht alte Glieder, solange ein Glied lebt |
 | Cron-Protokoll | `cron_runs` | `cron_runs` | 90 | Laufbeginn | Betriebsdaten ohne Personenbezug; Fehlersuche und Trends |
 | Zugestellte Outbox-Ereignisse samt Zustellprotokoll | `outbox_events` (status `delivered`), `webhook_deliveries` | `delivered_outbox_events` | 30 | Zustellung | Nutzlast kann Bestelldaten tragen; Empfänger können Ausfälle noch nachfragen |
+| Unzustellbare Outbox-Ereignisse samt Zustellprotokoll | `outbox_events` (status `dead_letter`), `webhook_deliveries` | `dead_letter_outbox_events` | 90 | Anlage | Zeit, eine kaputte Händler-Anbindung zu reparieren und nachzuliefern; `dead_letter` hat keinen eigenen Zeitstempel |
 <!-- fristen:end -->
 
 ## Anderswo geregelt
@@ -38,13 +39,16 @@ Laufende), nicht ab Anlage.
 | Rechnungen, Rechnungsnummernkreis | `invoices`, `invoice_number_seq` | GoBD: 10 Jahre, lückenlose Nummern |
 | Kundenstamm | `customers` | löscht der Händler (Soft-Delete) oder pseudonymisiert ihn auf Antrag (`POST /v1/dsgvo/pseudonymize-customer`) |
 | Einkaufsanforderungen | `supplier_purchase_requests` | tragen keine personenbezogenen Daten (SKU, Menge, Lieferant), buchungsrelevant |
-| Unzustellbare Outbox-Ereignisse | `outbox_events` (status `dead_letter`) | brauchen manuelle Bearbeitung; Frist offen (siehe unten) |
+| Retouren-Freitext des Kunden | Durable Object je Bestellung | Teil des Bestellbelegs; wird auch beim Pseudonymisieren nicht entfernt (Entscheidung des Betreibers) |
 
-## Offene Fragen an den Betreiber
+## Entscheidungen des Betreibers (29.11.2026)
 
-Diese Fristen sind technisch begründet, nicht rechtlich geprüft:
+| Frage | Entscheidung |
+|---|---|
+| Reichen die Fristen oben? | Ja, so lassen |
+| Wie lange bleiben `dead_letter`-Ereignisse? | 90 Tage ab Anlage, dann löscht der Job sie |
+| Retouren-Freitext beim Pseudonymisieren entfernen? | Nein, bleibt als Teil des Bestellbelegs |
+| Wer darf die DSGVO-Auskunft abrufen? | Inhaber und API-Keys mit vollem Scope (kein `read`-Scope, keine einfachen Mitarbeiter) |
+| `orders.customer_snapshot` in der Auskunft nennen? | Ja, der Export nennt es ausdrücklich im Feld `notes` |
 
-- Reichen die Fristen oben, oder verlangt das Verarbeitungsverzeichnis andere?
-- Wie lange dürfen `dead_letter`-Ereignisse liegen bleiben?
-- Retouren (Durable Object je Bestellung) können Freitext des Kunden tragen. Sie gelten hier als Teil des Bestellbelegs und werden weder gelöscht noch pseudonymisiert — ist das so gewollt?
-- `orders.customer_snapshot` bleibt bei Pseudonymisierung im Klartext (Rechnungsempfänger). Muss das in der Auskunft an Betroffene ausdrücklich stehen? (Der Export nennt es in `notes`.)
+Die Fristen sind technisch begründet; eine rechtliche Prüfung (Verarbeitungsverzeichnis) ersetzt diese Tabelle nicht.

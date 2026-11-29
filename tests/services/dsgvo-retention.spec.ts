@@ -84,14 +84,14 @@ describe("purgeExpired", () => {
     expect(await ids("SELECT id FROM cron_runs")).toEqual(["cr_alt_laeuft", "cr_jung"]);
   });
 
-  it("Outbox: nur zugestellte nach Frist, samt Zustellprotokoll; offene und dead_letter bleiben", async () => {
+  it("Outbox: nur zugestellte nach Frist, samt Zustellprotokoll; offene und junge dead_letter bleiben", async () => {
     const f = RETENTION_DAYS.delivered_outbox_events;
     const ts = new Date().toISOString();
     await run("INSERT INTO webhook_subscriptions (id, tenant_id, url, signing_secret, created_at, updated_at) VALUES ('ws_1', ?, 'https://hooks.example.com/x', 's', ?, ?)", t.tenant_id, ts, ts);
     const events: Array<[string, string, string | null, string]> = [
       ["ev_alt", "delivered", ago(f + 1), ago(f + 2)],
       ["ev_jung", "delivered", ago(1), ago(1)],
-      ["ev_dead", "dead_letter", null, ago(f + 100)],
+      ["ev_dead", "dead_letter", null, ago(f + 2)], // jünger als die dead_letter-Frist
       ["ev_offen", "pending", null, ago(f + 100)],
     ];
     for (const [id, status, delivered, created] of events) {
@@ -100,8 +100,23 @@ describe("purgeExpired", () => {
     }
     const counts = await purgeExpired(env.DB, NOW);
     expect(counts.delivered_outbox_events).toBe(1);
+    expect(counts.dead_letter_outbox_events).toBe(0);
     expect(await ids("SELECT id FROM outbox_events")).toEqual(["ev_dead", "ev_jung", "ev_offen"]);
     expect(await ids("SELECT id FROM webhook_deliveries")).toEqual(["wd_ev_dead", "wd_ev_jung", "wd_ev_offen"]);
+  });
+
+  it("dead_letter: nach 90 Tagen ab Anlage weg, samt Zustellprotokoll; jüngere bleiben", async () => {
+    const f = RETENTION_DAYS.dead_letter_outbox_events;
+    const ts = new Date().toISOString();
+    await run("INSERT INTO webhook_subscriptions (id, tenant_id, url, signing_secret, created_at, updated_at) VALUES ('ws_d', ?, 'https://hooks.example.com/x', 's', ?, ?)", t.tenant_id, ts, ts);
+    for (const [id, created] of [["dl_alt", ago(f + 1)], ["dl_jung", ago(f - 1)]] as const) {
+      await run("INSERT INTO outbox_events (id, tenant_id, topic, aggregate_id, payload, status, created_at) VALUES (?, ?, 'order.confirmed.v1', 'o', '{}', 'dead_letter', ?)", id, t.tenant_id, created);
+      await run("INSERT INTO webhook_deliveries (id, event_id, subscription_id, status, attempt, created_at) VALUES (?, ?, 'ws_d', 'failed', 8, ?)", `wd_${id}`, id, created);
+    }
+    const counts = await purgeExpired(env.DB, NOW);
+    expect(counts.dead_letter_outbox_events).toBe(1);
+    expect(await ids("SELECT id FROM outbox_events")).toEqual(["dl_jung"]);
+    expect(await ids("SELECT id FROM webhook_deliveries")).toEqual(["wd_dl_jung"]);
   });
 
   it("Rechnungen und Bestellungen bleiben unberührt, egal wie alt", async () => {
