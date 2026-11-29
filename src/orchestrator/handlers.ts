@@ -1,24 +1,41 @@
-import type { Env } from "../env";
+import type { Env, QueueMessage } from "../env";
 import type { OrderDoc, Step, StepType, ExecutedStep, OrderState } from "../schemas/order";
 import { canTransition } from "./state-machine";
 import { CodedError } from "../errors/catalog";
 import { getDb } from "../db/client";
 import * as customersRepo from "../repos/customers";
-import * as productsRepo from "../repos/products";
-import { resolvePricingFromDb } from "../services/pricing-resolver";
-import { resolveTaxFromDb } from "../services/tax-resolver";
+import { resolvePricingManyFromDb } from "../services/pricing-resolver";
+import { resolveTax } from "../engines/tax";
 import * as stockSvc from "../services/stock";
 import { evaluateGates, blockingFromGates, type GateContext } from "./gates";
 import { roundHalfToEvenInt } from "../engines/pricing";
-import { eq, and, isNull } from "drizzle-orm";
-import { orders } from "../db/schema/orders";
+import { eq, and, gt, inArray, isNull, lte, or } from "drizzle-orm";
 import { warehouses } from "../db/schema/stock";
+import { tenants } from "../db/schema/tenants";
+import { products } from "../db/schema/products";
+import { tax_rules } from "../db/schema/tax";
 import { cancelPurchaseRequests, createPurchaseRequests, lineSource, sourceForLine, type LineSource } from "../sourcing/fulfil";
+
+type Customer = Awaited<ReturnType<typeof customersRepo.requireById>>;
+type Tenant = typeof tenants.$inferSelect;
+
+/**
+ * Was eine Kette (eine Anfrage) nur einmal laden muss: Kunde, Tenant und
+ * Standardlager sind für alle Schritte und Positionen dieselben. Vorher lasen
+ * resolve und validate_gates den Kunden je für sich, reserve_stock das Lager.
+ * Lebt nur für eine Kette (runChain), nie über Anfragen hinweg.
+ */
+export interface ChainMemo {
+  customer?: Promise<Customer>;
+  tenant?: Promise<Tenant | undefined>;
+  defaultWarehouse?: Promise<string | undefined>;
+}
 
 export interface HandlerContext {
   env: Env;
   step: Step;
   now: string;
+  memo?: ChainMemo;
 }
 
 export interface HandlerResult {
@@ -26,6 +43,22 @@ export interface HandlerResult {
   decision_reason?: string;
   result_summary?: Record<string, unknown>;
   blocked?: boolean;
+  /** Erst NACH dem Speichern des Auftrags in die Queue (runChain). */
+  after_commit?: QueueMessage[];
+}
+
+export function memoCustomer(env: Env, tenant_id: string, customer_id: string, memo: ChainMemo = {}): Promise<Customer> {
+  return (memo.customer ??= customersRepo.requireById(getDb(env.DB), tenant_id, customer_id));
+}
+
+export function memoTenant(env: Env, tenant_id: string, memo: ChainMemo = {}): Promise<Tenant | undefined> {
+  return (memo.tenant ??= getDb(env.DB).select().from(tenants)
+    .where(and(eq(tenants.id, tenant_id), isNull(tenants.deleted_at))).limit(1).then((r) => r[0]));
+}
+
+export function memoDefaultWarehouse(env: Env, tenant_id: string, memo: ChainMemo = {}): Promise<string | undefined> {
+  return (memo.defaultWarehouse ??= getDb(env.DB).select({ id: warehouses.id }).from(warehouses)
+    .where(and(eq(warehouses.tenant_id, tenant_id), eq(warehouses.is_default, 1))).limit(1).then((r) => r[0]?.id));
 }
 
 type Handler = (doc: OrderDoc, ctx: HandlerContext) => Promise<HandlerResult>;
@@ -70,34 +103,43 @@ function moveToHold(doc: OrderDoc, blocking: OrderDoc["issues"]["blocking"]): Or
   };
 }
 
-const resolveHandler: Handler = async (doc, { env, step, now }) => {
+const resolveHandler: Handler = async (doc, { env, step, now, memo }) => {
   const started = now;
   const db = getDb(env.DB);
-  // Kunde und Tenant sind für alle Zeilen dieselben: einmal laden statt je Zeile
-  // (zwei Abfragen je Position weniger, docs/lasttest-2026-11.md).
-  const { tenants } = await import("../db/schema/tenants");
-  const [customer, trow] = await Promise.all([
-    customersRepo.requireById(db, doc.meta.tenant_id, doc.customer_id),
-    db.select().from(tenants).where(and(eq(tenants.id, doc.meta.tenant_id), isNull(tenants.deleted_at))).limit(1).then((r) => r[0]),
+  // Kunde und Tenant sind für alle Zeilen dieselben: einmal je Kette. Artikel,
+  // Steuerregeln und Preise für ALLE Zeilen auf einmal statt je Zeile 4–5
+  // Rundreisen (docs/lasttest-2026-11.md). Ausgewertet wird je Zeile wie
+  // vorher; dieselben Abfragen (Tenant-Filter, deleted_at), dieselbe Engine.
+  const tenant_id = doc.meta.tenant_id;
+  const skus = [...new Set(doc.lines.map((l) => l.sku_id))];
+  const [customer, trow, skuRows, taxRows] = await Promise.all([
+    memoCustomer(env, tenant_id, doc.customer_id, memo),
+    memoTenant(env, tenant_id, memo),
+    skus.length
+      ? db.select().from(products).where(and(eq(products.tenant_id, tenant_id), inArray(products.id, skus), isNull(products.deleted_at)))
+      : Promise.resolve([]),
+    db.select().from(tax_rules).where(and(
+      or(eq(tax_rules.tenant_id, tenant_id), isNull(tax_rules.tenant_id)),
+      lte(tax_rules.valid_from, now),
+      or(isNull(tax_rules.valid_to), gt(tax_rules.valid_to, now)),
+    )),
   ]);
   if (!trow) throw new CodedError("GH-TENANT-001");
-  const newLines = await Promise.all(doc.lines.map(async (line) => {
-    const sku = await productsRepo.requireById(db, doc.meta.tenant_id, line.sku_id);
-    const pricing = await resolvePricingFromDb(db, {
-      tenant_id: doc.meta.tenant_id,
-      customer_id: doc.customer_id,
-      sku_id: line.sku_id,
-      qty: line.qty,
-      on_date: now,
-    });
-    const tax = await resolveTaxFromDb(db, doc.meta.tenant_id, {
+  const skuById = new Map(skuRows.map((p) => [p.id, p]));
+  for (const line of doc.lines) if (!skuById.has(line.sku_id)) throw new CodedError("GH-PROD-001");
+  const prices = await resolvePricingManyFromDb(db, { tenant_id, customer_id: doc.customer_id, on_date: now },
+    doc.lines.map((l) => ({ sku_id: l.sku_id, qty: l.qty })));
+  const newLines = doc.lines.map((line, i) => {
+    const sku = skuById.get(line.sku_id)!;
+    const pricing = prices[i]!;
+    const tax = resolveTax({
       tenant_country: trow.country,
       customer_country: customer.country,
       b2b_b2c: customer.b2b_b2c as "b2b" | "b2c",
       vat_status: customer.vat_status as "valid" | "invalid" | "unknown" | "not_required",
       sku_tax_class: sku.tax_class as "standard" | "reduced" | "zero",
       on_date: now,
-    });
+    }, taxRows);
     // Integer-skaliertes Banker-Rounding für Tax (#M-003): rate_pct auf Skala 10000.
     const lineSubtotal = pricing.unit_price_cents * line.qty;
     const rateScaled = Math.round(tax.rate_pct * 100); // 19.5 → 1950
@@ -115,7 +157,7 @@ const resolveHandler: Handler = async (doc, { env, step, now }) => {
         tax,
       },
     };
-  }));
+  });
   const subtotal = newLines.reduce((acc, l) => acc + (l.unit_price_cents ?? 0) * l.qty, 0);
   const taxTotal = newLines.reduce((acc, l) => acc + ((l.line_total_cents ?? 0) - (l.unit_price_cents ?? 0) * l.qty), 0);
   const totalCents = subtotal + taxTotal;
@@ -132,9 +174,8 @@ const resolveHandler: Handler = async (doc, { env, step, now }) => {
   return { doc: next, decision_reason: "pricing+tax_resolved" };
 };
 
-const validateGatesHandler: Handler = async (doc, { env, step, now }) => {
-  const db = getDb(env.DB);
-  const customer = await customersRepo.requireById(db, doc.meta.tenant_id, doc.customer_id);
+const validateGatesHandler: Handler = async (doc, { env, step, now, memo }) => {
+  const customer = await memoCustomer(env, doc.meta.tenant_id, doc.customer_id, memo);
   // Outstanding-Total = grobe v1 Schätzung: 0 (M22+ liefert echte Berechnung).
   const ctx: GateContext = {
     customer: {
@@ -158,15 +199,14 @@ const validateGatesHandler: Handler = async (doc, { env, step, now }) => {
   return { doc: next, decision_reason: "gates_passed" };
 };
 
-const reserveStockHandler: Handler = async (doc, { env, step, now }) => {
+const reserveStockHandler: Handler = async (doc, { env, step, now, memo }) => {
   const db = getDb(env.DB);
   const { fefoCheck } = await import("../services/fefo");
   // Ohne warehouse_id (MCP-Entwürfe tragen keines) gilt das Standardlager des
   // Tenants. Bis 2026-11-17 hieß der Rückfall fest "wh_default" — ein Lager,
   // das es nirgends gibt: jede MCP-Bestellung lief ins Leere (GH-FEFO-001).
   const defaultWh = (step.args.default_warehouse_id as string | undefined)
-    ?? (await db.select({ id: warehouses.id }).from(warehouses)
-      .where(and(eq(warehouses.tenant_id, doc.meta.tenant_id), eq(warehouses.is_default, 1))).limit(1))[0]?.id
+    ?? (doc.lines.some((l) => !l.warehouse_id) ? await memoDefaultWarehouse(env, doc.meta.tenant_id, memo) : undefined)
     ?? "wh_default";
   const whOf = (line: OrderDoc["lines"][number]) => line.warehouse_id ?? defaultWh;
 
@@ -378,6 +418,15 @@ const emitEventHandler: Handler = async (doc, { step, now }) => {
 };
 
 const generateInvoiceHandler: Handler = async (doc, { env, step, now }) => {
+  // Aufgeschoben (Kunden-Bestätigung seit 2026-11-29): PDF-Erzeugung und
+  // R2-Upload kosteten ~240 ms im Bestätigungsaufruf. Der Schritt merkt die
+  // Rechnung nur als offen vor; NACH dem Speichern geht eine Nachricht in die
+  // Queue (services/invoice-async.ts), der Sweeper holt liegen gebliebene nach.
+  if (step.args.defer === true) {
+    const next = appendExecuted({ ...doc, external_refs: { ...doc.external_refs, invoice_status: "pending" } },
+      step, now, new Date().toISOString(), "invoice_queued");
+    return { doc: next, after_commit: [{ kind: "invoice", tenant_id: doc.meta.tenant_id, order_id: doc.meta.id }] };
+  }
   try {
     const { generateForOrder } = await import("../services/invoice");
     const inv = await generateForOrder(env, { tenant_id: doc.meta.tenant_id, order_id: doc.meta.id });

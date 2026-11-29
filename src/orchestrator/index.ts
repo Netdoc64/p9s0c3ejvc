@@ -1,57 +1,127 @@
-import type { Env } from "../env";
+import type { Env, QueueMessage } from "../env";
 import type { OrderDoc } from "../schemas/order";
 import * as ordersRepo from "../repos/orders";
-import { HANDLERS } from "./handlers";
+import { getDb } from "../db/client";
+import { HANDLERS, type ChainMemo } from "./handlers";
 import { isInternalStep } from "./state-machine";
 
 const MAX_AUTO_CHAIN_STEPS = 20;
 
 /**
- * Stateless Step-Runner. Reads doc, evaluiert plan.next_steps, führt aus,
- * persistiert. Auto-Chain für Internal-Steps; bricht bei External/User-Interaction.
- *
- * Outbox-Tx (M12 hardening): emit_event-Handler legen Events in
- * `doc.external_refs._pending_emits` ab; ordersRepo.update inserted sie
- * atomar im selben D1-Batch wie das UPDATE. Nach Save: Queue-Push für
- * sofortige Delivery (best-effort; Sweeper holt nach).
+ * Schritte, vor denen der bisherige Stand gespeichert sein MUSS: sie lesen den
+ * Auftrag selbst aus D1 (generate_invoice → services/invoice.ts) oder lösen
+ * etwas aus, das sich nicht still zurücknehmen lässt (Rechnungsnummer).
+ * Die aufgeschobene Rechnung (args.defer) liest nichts und braucht das nicht.
  */
-export async function runNextStep(env: Env, tenant_id: string, order_id: string, max_steps = MAX_AUTO_CHAIN_STEPS, known?: { doc: OrderDoc; etag: string }): Promise<{ doc: OrderDoc; etag: string; steps_executed: number }> {
-  const db = (await import("../db/client")).getDb(env.DB);
+function needsFlushBefore(step: { type: string; args: Record<string, unknown> }): boolean {
+  return step.type === "generate_invoice" && step.args.defer !== true;
+}
+
+export interface ChainStart {
+  doc: OrderDoc;
+  /** Version des gespeicherten Stands; `null` = Auftrag ist noch nicht angelegt. */
+  etag: string | null;
+  /** `doc` weicht vom gespeicherten Stand ab (z. B. frisch eingeplante Schritte). */
+  dirty?: boolean;
+}
+
+/**
+ * Führt die Schritte aus `plan.next_steps` aus und SPEICHERT EINMAL am Ende
+ * (vorher: nach jedem Schritt Lesen + Batch, beim Anlegen 4×, beim Bestätigen
+ * 3×; docs/lasttest-2026-11.md). Interne Schritte verketten sich im Speicher;
+ * die Kette bricht bei externen Schritten und bei `blocked`.
+ *
+ * Gespeichert wird mit Versionsprüfung über den GANZEN Batch
+ * (ordersRepo.save): hat jemand anderes den Auftrag inzwischen geändert,
+ * schreibt diese Kette nichts und es fliegt GH-ORDER-002.
+ *
+ * Wirft ein Schritt, bleibt wie bisher gespeichert, was bis dahin gelang (der
+ * Stand nach dem letzten erfolgreichen Schritt), dann geht der Fehler weiter.
+ *
+ * Outbox-Tx (M12): emit_event legt Events in `doc.external_refs._pending_emits`
+ * ab; ordersRepo.save/create fügt sie im selben D1-Batch ein. Nach dem
+ * Speichern: Queue-Push (best-effort; der Sweeper holt nach), ebenso für
+ * Nachrichten, die Schritte erst nach dem Speichern abschicken (`after_commit`).
+ */
+export async function runChain(
+  env: Env, start: ChainStart, opts: { max_steps?: number; memo?: ChainMemo } = {},
+): Promise<{ doc: OrderDoc; etag: string; steps_executed: number }> {
+  const db = getDb(env.DB);
+  const { tenant_id, id: order_id } = start.doc.meta;
+  const memo: ChainMemo = opts.memo ?? {};
+  const max_steps = opts.max_steps ?? MAX_AUTO_CHAIN_STEPS;
+
+  let savedEtag = start.etag;
+  let doc = start.doc;
+  let dirty = start.etag === null || start.dirty === true;
+  const emitted: string[] = [];
+  const afterCommit: QueueMessage[] = [];
+
+  const flush = async () => {
+    if (!dirty && savedEtag !== null) return;
+    const r = savedEtag === null
+      ? await ordersRepo.create(db, doc)
+      : await ordersRepo.save(db, tenant_id, order_id, savedEtag, doc);
+    doc = r.doc;
+    savedEtag = r.etag;
+    emitted.push(...r.emitted_event_ids);
+    dirty = false;
+  };
 
   let chained = 0;
-  // `known`: soeben ANGELEGTER Auftrag (ordersRepo.create) — spart das erneute
-  // Lesen. Nur dafür: eine fremde Änderung ist ausgeschlossen, solange niemand
-  // außer diesem Aufruf die neue Auftrags-ID kennt.
-  let result = known && known.doc.meta.id === order_id && known.doc.meta.tenant_id === tenant_id
-    ? known : await ordersRepo.requireById(db, tenant_id, order_id);
-  let doc = result.doc;
-  let etag = result.etag;
+  let pendingAfter: QueueMessage[] = [];
+  try {
+    while (chained < max_steps) {
+      const next = doc.plan.next_steps[0];
+      if (!next) break;
+      const handler = HANDLERS[next.type];
+      if (!handler) break;
+      if (needsFlushBefore(next)) {
+        await flush();
+        afterCommit.push(...pendingAfter);
+        pendingAfter = [];
+      }
 
-  while (chained < max_steps) {
-    const next = doc.plan.next_steps[0];
-    if (!next) break;
+      const handlerResult = await handler(doc, { env, step: next, now: new Date().toISOString(), memo });
+      doc = handlerResult.doc;
+      dirty = true;
+      chained += 1;
+      if (handlerResult.after_commit) pendingAfter.push(...handlerResult.after_commit);
 
-    const handler = HANDLERS[next.type];
-    if (!handler) break;
-
-    const now = new Date().toISOString();
-    const handlerResult = await handler(doc, { env, step: next, now });
-    const newDoc = handlerResult.doc;
-
-    // Persist atomar mit Outbox-Inserts (siehe ordersRepo.update)
-    const updated = await ordersRepo.update(db, tenant_id, order_id, etag, () => newDoc);
-    doc = updated.doc;
-    etag = updated.etag;
-    chained += 1;
-
-    // Post-commit-Queue-Push (best-effort). Sweeper-Cron holt zurückgebliebene Events.
-    for (const event_id of updated.emitted_event_ids) {
-      try { await env.OUTBOX_QUEUE.send({ event_id }); } catch { /* sweeper picks up */ }
+      if (handlerResult.blocked) break;
+      if (!isInternalStep(next.type)) break;
     }
-
-    if (handlerResult.blocked) break;
-    if (!isInternalStep(next.type)) break;
+  } catch (err) {
+    // Wie vorher: was bis zum Fehler gelang, bleibt gespeichert. Scheitert auch
+    // das, gewinnt der ursprüngliche Fehler.
+    let flushed = false;
+    try { await flush(); flushed = true; } catch { /* ursprünglicher Fehler zählt */ }
+    await pushAll(env, emitted, flushed ? [...afterCommit, ...pendingAfter] : afterCommit);
+    throw err;
   }
+  await flush();
+  afterCommit.push(...pendingAfter);
+  await pushAll(env, emitted, afterCommit);
 
-  return { doc, etag, steps_executed: chained };
+  return { doc, etag: savedEtag as string, steps_executed: chained };
+}
+
+async function pushAll(env: Env, event_ids: string[], messages: QueueMessage[]): Promise<void> {
+  // Post-commit-Queue-Push (best-effort). Sweeper-Cron holt zurückgebliebene Events
+  // (outbox-sweep) bzw. offene Rechnungen (invoice_status = pending) nach.
+  const all: QueueMessage[] = [...event_ids.map((event_id) => ({ event_id }) as QueueMessage), ...messages];
+  await Promise.all(all.map(async (m) => {
+    try { await env.OUTBOX_QUEUE.send(m); } catch { /* sweeper picks up */ }
+  }));
+}
+
+/**
+ * Stateless Step-Runner: liest den Auftrag (oder nimmt den bekannten,
+ * GESPEICHERTEN Stand) und führt `runChain` aus.
+ */
+export async function runNextStep(env: Env, tenant_id: string, order_id: string, max_steps = MAX_AUTO_CHAIN_STEPS, known?: { doc: OrderDoc; etag: string }): Promise<{ doc: OrderDoc; etag: string; steps_executed: number }> {
+  const db = getDb(env.DB);
+  const start = known && known.doc.meta.id === order_id && known.doc.meta.tenant_id === tenant_id
+    ? known : await ordersRepo.requireById(db, tenant_id, order_id);
+  return runChain(env, start, { max_steps });
 }

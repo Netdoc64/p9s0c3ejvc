@@ -7,6 +7,7 @@ import { customers } from "../../src/db/schema/customers";
 import { newId } from "../../src/lib/ids";
 import * as ordersRepo from "../../src/repos/orders";
 import * as stockSvc from "../../src/services/stock";
+import { issueDeferredInvoice, requeuePendingInvoices } from "../../src/services/invoice-async";
 import type { Env } from "../../src/env";
 import type { OrderDoc } from "../../src/schemas/order";
 
@@ -78,6 +79,9 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await env.DB.prepare("DELETE FROM customer_order_operations").run();
+  await env.DB.prepare("DELETE FROM invoices").run();
+  await env.DB.prepare("DELETE FROM outbox_events").run();
+  await env.DB.prepare("DELETE FROM order_lines").run();
   await env.DB.prepare("DELETE FROM orders").run();
   await env.DB.prepare("DELETE FROM customers").run();
   await env.DB.prepare("DELETE FROM stock_movements").run();
@@ -120,5 +124,57 @@ describe("Checkout der Kunden-API", () => {
       expect(res.status, path).toBe(404);
       expect(await code(res), path).toBe("GH-ORDER-001");
     }
+  });
+
+  it("Bestätigen liefert die Rechnung als offen; die Queue stellt sie danach aus (einmal, gleiche Nummer)", async () => {
+    await env.DB.prepare("UPDATE tenants SET vat_id = 'NL000000000B01', address = ? WHERE id = ?")
+      .bind(JSON.stringify({ line1: "Teststraße 1", postal_code: "12345", city: "Teststadt" }), t.tenant_id).run();
+    const o = await awaitingOrder(custA);
+    const res = await post(custA, `/orders/${o.id}/confirm`, { operation_id: "op_rechnung_1", expected_revision: o.etag }, "idem_rechnung_1");
+    expect(res.status).toBe(200);
+    const body = await res.json() as { state: string; invoice: unknown; revision: string };
+    expect(body.state).toBe("confirmed");
+    expect(body.invoice).toEqual({ available: false, status: "pending" });
+
+    // Antwort = gespeicherter Stand (keine zweite Speicherung danach).
+    const saved = await ordersRepo.requireById(getDb(env.DB), t.tenant_id, o.id);
+    expect(saved.etag).toBe(body.revision);
+    expect((saved.doc.external_refs as Record<string, unknown>).invoice_status).toBe("pending");
+    const events = await env.DB.prepare("SELECT topic FROM outbox_events WHERE aggregate_id = ?").bind(o.id).all<{ topic: string }>();
+    expect(events.results.map((e) => e.topic)).toEqual(["order.confirmed.v1"]);
+
+    // Zweimal zugestellt (Queue-Wiederholung, Sweeper): eine Rechnung, eine Nummer.
+    const outcomes = await Promise.all([issueDeferredInvoice(E, t.tenant_id, o.id), issueDeferredInvoice(E, t.tenant_id, o.id)]);
+    expect(outcomes).toContain("issued");
+    const inv = await env.DB.prepare("SELECT invoice_number FROM invoices WHERE order_id = ?").bind(o.id).all<{ invoice_number: string }>();
+    expect(inv.results).toHaveLength(1);
+    const after = await SELF.fetch(`https://example.com/v1/customer/orders/${o.id}`, { headers: { ...CLIENT, Authorization: `Bearer ${await token(custA)}` } });
+    const view = await after.json() as { invoice: unknown };
+    expect(view.invoice).toEqual({ number: inv.results[0]!.invoice_number, available: true, status: "ready" });
+    const pdf = await SELF.fetch(`https://example.com/v1/customer/orders/${o.id}/invoice`, { headers: { ...CLIENT, Authorization: `Bearer ${await token(custA)}` } });
+    expect(pdf.status).toBe(200);
+    await pdf.arrayBuffer();
+    expect(await requeuePendingInvoices(E)).toBe(0);
+  });
+
+  it("fehlen dem Verkäufer Pflichtangaben, bleibt die Bestellung bestätigt und die Rechnung scheitert wie vorher (GH-PDF-001 im Plan)", async () => {
+    const o = await awaitingOrder(custA);
+    const res = await post(custA, `/orders/${o.id}/confirm`, {});
+    expect(res.status).toBe(200);
+    expect(await issueDeferredInvoice(E, t.tenant_id, o.id)).toBe("failed");
+    const saved = await ordersRepo.requireById(getDb(env.DB), t.tenant_id, o.id);
+    expect(saved.doc.state.current).toBe("confirmed");
+    expect((saved.doc.external_refs as Record<string, unknown>).invoice_status).toBe("failed");
+    expect(saved.doc.plan.executed_steps.at(-1)).toMatchObject({ type: "generate_invoice", error_code: "GH-PDF-001" });
+    const view = await (await SELF.fetch(`https://example.com/v1/customer/orders/${o.id}`, { headers: { ...CLIENT, Authorization: `Bearer ${await token(custA)}` } })).json() as { invoice: unknown };
+    expect(view.invoice).toBeNull();
+  });
+
+  it("liegen gebliebene offene Rechnung wird vom Sweeper wieder eingereiht", async () => {
+    const o = await awaitingOrder(custA);
+    expect((await post(custA, `/orders/${o.id}/confirm`, {})).status).toBe(200);
+    expect(await requeuePendingInvoices(E)).toBe(0); // frisch: noch nicht liegen geblieben
+    await env.DB.prepare("UPDATE orders SET updated_at = ? WHERE id = ?").bind(new Date(Date.now() - 10 * 60_000).toISOString(), o.id).run();
+    expect(await requeuePendingInvoices(E)).toBe(1);
   });
 });
