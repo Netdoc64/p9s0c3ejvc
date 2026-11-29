@@ -190,6 +190,21 @@ describe("Checkout der Kunden-API", () => {
     expect((await viewOf(o.id)).invoice).toBeNull();
   });
 
+  it("vorübergehender Fehler (Nummern-DO nicht erreichbar): zurück auf pending, nach 5 Versuchen endgültig gescheitert", async () => {
+    await withSellerData();
+    const o = await awaitingOrder(custA);
+    await confirmRecord(E, { tenant_id: t.tenant_id, customer_id: custA }, o.id);
+    const broken = { ...E, INVOICE_NUMBER_DO: { idFromName: () => ({}), get: () => ({ fetch: async () => new Response("down", { status: 503 }) }) } } as unknown as Env;
+    for (let i = 1; i <= 4; i++) {
+      expect(await issueDeferredInvoice(broken, t.tenant_id, o.id)).toBe("retry");
+      expect(await refsOf(o.id)).toMatchObject({ invoice_status: "pending", invoice_attempts: i });
+    }
+    expect(await issueDeferredInvoice(broken, t.tenant_id, o.id)).toBe("failed");
+    expect(await refsOf(o.id)).toMatchObject({ invoice_status: "failed", invoice_attempts: 5 });
+    const inv = await env.DB.prepare("SELECT COUNT(*) AS n FROM invoices WHERE order_id = ?").bind(o.id).first<{ n: number }>();
+    expect(inv?.n).toBe(0);
+  });
+
   it("liegen gebliebene offene Rechnung wird vom Sweeper wieder eingereiht", async () => {
     const o = await awaitingOrder(custA);
     await confirmRecord(E, { tenant_id: t.tenant_id, customer_id: custA }, o.id);
