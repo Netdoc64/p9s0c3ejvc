@@ -193,6 +193,46 @@ export default function Pilot() {
     return () => { current = false; setLoading(false); };
   }, [session, api, screen, refresh]);
 
+  const pendingInvoiceOrderId = (screen === "success" || screen === "order") &&
+    order?.invoice_pending && !order.invoice_available ? order.id : undefined;
+  useEffect(() => {
+    if (!session || !pendingInvoiceOrderId || requiresLogin) return;
+    const deadline = Date.now() + 30_000;
+    let active = true;
+    let delay = 1000;
+    let timer: ReturnType<typeof setTimeout>;
+
+    function schedule(retryAfter = 0) {
+      const wait = Math.max(delay, retryAfter * 1000);
+      if (Date.now() + wait < deadline) timer = setTimeout(() => void poll(), wait);
+      delay = Math.min(delay * 2, 8000);
+    }
+
+    async function poll() {
+      if (!active || Date.now() >= deadline || !session || !pendingInvoiceOrderId) return;
+      if (working.current) { schedule(); return; }
+      try {
+        const next = await api.order(session, pendingInvoiceOrderId);
+        if (!active || Date.now() >= deadline) return;
+        if (!working.current && (next.invoice_available || !next.invoice_pending)) {
+          setOrder((previous) => previous?.id === pendingInvoiceOrderId && previous.invoice_pending ? next : previous);
+          return;
+        }
+        schedule();
+      } catch (cause) {
+        if (!active || Date.now() >= deadline) return;
+        if (cause instanceof RequestFailure && reauthCodes.has(cause.code)) {
+          showFailure(cause, "Bitte melde dich erneut an.");
+          return;
+        }
+        schedule(cause instanceof RequestFailure ? cause.retryAfter : undefined);
+      }
+    }
+
+    schedule();
+    return () => { active = false; clearTimeout(timer); };
+  }, [session, api, pendingInvoiceOrderId, requiresLogin]);
+
   function back() {
     if (busy) return true;
     if (cancelPrompt) { setCancelPrompt(false); return true; }
@@ -355,7 +395,7 @@ export default function Pilot() {
   }
 
   function openInvoice(value: Order) {
-    if (!session) return;
+    if (!session || !value.invoice_available) return;
     void run(async () => {
       const current = generation.current;
       const pdf = await api.invoice(session, value.id);
@@ -420,7 +460,8 @@ export default function Pilot() {
             go={go} checkPending={checkPending} support={support} repeatPending={() => {
               if (pending) void run(() => send(pending));
             }} />}
-          {screen === "success" && order && <ConfirmationScreen order={order} viewOrder={() => openOrderDetail(order)}
+          {screen === "success" && order && <ConfirmationScreen order={order} busy={busy} openInvoice={() => openInvoice(order)}
+            viewOrder={() => openOrderDetail(order)}
             copyReference={() => void run(async () => { await Clipboard.setStringAsync(order.customer_reference); setMessage("Bestellnummer kopiert."); })}
             continueShopping={() => go("catalog")} />}
           {screen === "orders" && <OrdersScreen pending={!!pending} history={history} filter={filter} loading={loading}

@@ -1,6 +1,7 @@
 import { Text } from "react-native";
 import type { Order } from "../../contracts";
 import { Button, Card, Message, styles } from "../../ui";
+import { InvoiceAction } from "../orders/view";
 import { OrderLines, TotalsView, type Screen } from "../shared";
 
 type ReviewProps = {
@@ -48,12 +49,16 @@ export function PendingScreen({ pending, busy, canRepeat, go, checkPending, repe
   </>;
 }
 
-type ConfirmationProps = { order: Order; viewOrder: () => void; copyReference: () => void; continueShopping: () => void };
+type ConfirmationProps = {
+  order: Order; busy: boolean; openInvoice: () => void; viewOrder: () => void;
+  copyReference: () => void; continueShopping: () => void;
+};
 
-export function ConfirmationScreen({ order, viewOrder, copyReference, continueShopping }: ConfirmationProps) {
+export function ConfirmationScreen({ order, busy, openInvoice, viewOrder, copyReference, continueShopping }: ConfirmationProps) {
   return <>
     <Message>Deine Bestellnummer lautet {order.customer_reference}.</Message>
     <TotalsView quote={order.totals} />
+    <InvoiceAction order={order} busy={busy} openInvoice={openInvoice} />
     <Button label="Bestellung ansehen" onPress={viewOrder} />
     <Button label="Bestellnummer kopieren" secondary onPress={copyReference} />
     <Button label="Weiter einkaufen" secondary onPress={continueShopping} />

@@ -32,7 +32,7 @@ interface WireOrder {
   created_at: string | null;
   totals: Omit<Order["totals"], "currency">;
   lines: (LineInput & { name: string | null; unit_price_cents: number | null; line_no: number; sale_unit?: string })[];
-  invoice: { available: true } | null;
+  invoice?: { available: true; status?: "ready"; number?: string } | { available: false; status: "pending" } | null;
   blocking: { code: string; line_no?: number }[];
   allowed_actions: OrderResult["allowed_actions"];
   reservation_expires_at?: string;
@@ -53,7 +53,9 @@ function normalizeOrder(value: WireOrder): OrderResult {
       sku_id: line.sku_id, qty: line.qty, name: line.name ?? line.sku_id,
       sale_unit: line.sale_unit ?? "Einheit", unit_price_cents: line.unit_price_cents ?? 0,
     })),
-    invoice_available: value.invoice?.available === true, reservation_expires_at: value.reservation_expires_at,
+    invoice_available: value.invoice?.available === true,
+    invoice_pending: value.invoice?.status === "pending",
+    reservation_expires_at: value.reservation_expires_at,
     issues: value.blocking.map((issue) => ({
       code: issue.code, sku_id: value.lines.find((line) => line.line_no === issue.line_no)?.sku_id,
     })),

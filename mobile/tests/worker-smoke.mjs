@@ -59,6 +59,23 @@ try {
   assert.equal((await refreshed).status(), 200);
   await page.unroute("**/v1/customer/quotes");
   console.log("Pass: expired access token rotated through the worker");
+  const pendingInvoice = { available: false, status: "pending" };
+  await page.route("**/orders/*/confirm", async (route) => {
+    if (route.request().method() !== "POST") { await route.continue(); return; }
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    await route.fulfill({ response, json: { ...await response.json(), invoice: pendingInvoice } });
+  });
+  let invoicePolls = 0;
+  await page.route("**/v1/customer/orders/*", async (route) => {
+    if (route.request().method() !== "GET" || ++invoicePolls > 1) {
+      await route.continue();
+      return;
+    }
+    const response = await route.fetch();
+    assert.equal(response.status(), 200);
+    await route.fulfill({ response, json: { ...await response.json(), invoice: pendingInvoice } });
+  });
   let capturedReference;
   const confirm = page.waitForResponse((reply) => /\/orders\/[^/]+\/confirm$/.test(reply.url()) && reply.request().method() === "POST");
   await page.getByRole("button", { name: "Verbindlich bestellen" }).click();
@@ -66,9 +83,16 @@ try {
   assert.equal(confirmed.status(), 200);
   capturedReference = (await confirmed.json()).id;
   await page.getByRole("heading", { name: "Bestellung bestätigt", exact: true }).waitFor();
+  const invoiceButton = page.getByRole("button", { name: "Rechnung öffnen" });
+  await page.getByText("Rechnung wird erstellt …", { exact: true }).waitFor();
+  assert.equal(await invoiceButton.isDisabled(), true);
+  await page.getByRole("button", { name: "Rechnung öffnen", disabled: false }).waitFor();
+  assert.ok(invoicePolls >= 2);
+  await page.unroute("**/orders/*/confirm");
+  await page.unroute("**/v1/customer/orders/*");
   await page.getByRole("button", { name: "Bestellung ansehen" }).click();
   const download = page.waitForEvent("download");
-  await page.getByRole("button", { name: "Rechnung öffnen" }).click();
+  await invoiceButton.click();
   assert.equal((await download).suggestedFilename(), `${capturedReference}.pdf`);
   console.log("Pass: customer checkout and actual invoice PDF");
 

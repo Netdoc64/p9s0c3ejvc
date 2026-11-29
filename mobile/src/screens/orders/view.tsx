@@ -32,13 +32,23 @@ type OrderProps = {
   refresh: () => void; support: () => void;
 };
 
+export function InvoiceAction({ order, busy, openInvoice }: Pick<OrderProps, "order" | "busy" | "openInvoice">) {
+  return <>
+    {!order.invoice_available && <Text style={styles.muted} accessibilityLiveRegion="polite">
+      {order.invoice_pending ? "Rechnung wird erstellt …" : "Rechnung noch nicht verfügbar."}
+    </Text>}
+    {(order.invoice_pending || order.invoice_available) &&
+      <Button label="Rechnung öffnen" disabled={busy || !order.invoice_available} onPress={openInvoice} />}
+  </>;
+}
+
 export function OrderScreen({ order, busy, pending, review, openInvoice, refresh, support }: OrderProps) {
   return <>
     <Card><Text style={styles.heading}>{order.customer_reference}</Text><Text style={styles.body}>{statuses[order.state] ?? "Status aktualisieren"}</Text>
       <Text style={styles.muted}>{new Date(order.created_at).toLocaleDateString("de-DE")}</Text><OrderLines order={order} /></Card>
     <TotalsView quote={order.totals} />
     {order.state === "awaiting_confirmation" && order.allowed_actions?.includes("confirm") !== false && <Button label="Bestellung weiter prüfen" disabled={pending} onPress={review} />}
-    {order.invoice_available ? <Button label="Rechnung öffnen" disabled={busy} onPress={openInvoice} /> : <Text style={styles.muted}>Rechnung noch nicht verfügbar.</Text>}
+    <InvoiceAction order={order} busy={busy} openInvoice={openInvoice} />
     <Button label="Status aktualisieren" secondary disabled={busy} onPress={refresh} />
     <Button label="Händler zu dieser Bestellung kontaktieren" secondary onPress={support} />
   </>;
