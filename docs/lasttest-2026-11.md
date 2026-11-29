@@ -64,7 +64,7 @@ Fehler im Stress-Profil sind fast ausschließlich `D1 DB is overloaded. Too many
 
 Nicht angefasst: Auth, Rollen, Preis- und Steuerlogik, Rechnungsinhalt, Idempotenz.
 
-## Was noch über 1 s liegt, und warum
+## Was noch über 1 s lag, und warum (Stand 28.11.; behoben am 29.11., siehe Nachtrag)
 
 **Bestellung anlegen und bestätigen liegen bei der Ziel-Last bei 1,4–1,6 s p95.** Das ist kein Lastproblem: Schon bei einem einzelnen Kunden dauert es 0,9–1,0 s. Eine temporäre Zeitmessung im Worker (nicht im Code) ergab:
 
@@ -136,6 +136,49 @@ Invoke-RestMethod -Method Put -Headers $h -Body '{"read_replication":{"mode":"au
 ```
 
 **Was noch offen ist:** Die restlichen Fehler der Preisvorschau bei 40 Clients (bis 2 %, je nach Lauf) entstehen, wenn Isolate ihre Preisdaten je Kunde zum ersten Mal laden (`db.batch`, „D1 DB is overloaded“). Genau diese Lesezugriffe würden die Replikate abfangen. Ohne Replikation bleibt als Hebel, die Preisdaten je Tenant statt je Kunde zu laden. Das wird bei Tenants mit vielen Sonderpreisen groß.
+
+## Nachtrag 29.11.2026: Bestellweg (PR #75)
+
+Alle drei Punkte oben sind umgesetzt. Gemessen auf Staging mit `scripts/load-hot-paths.ts` (`run order order_supplier`) und frischem `seed-load`. **Vorher** lief auf Staging der Zweig einer anderen Sitzung auf `main` 62b4531; der berührt Bestellen und Bestätigen nicht. **Nachher** lief `main` eda8fe4 (#75 gemergt).
+
+### Ziel-Last (20 Kunden, 1 s Pause)
+
+| Weg | p50 vorher → nachher | p95 vorher | p95 nachher | p99 nachher | Durchsatz vorher → nachher | Fehler |
+|---|---|---|---|---|---|---|
+| Bestellung anlegen (3 Lagerpositionen) | 1.101 → 527 ms | 1.606 ms | **975 ms** | 1.009 ms | 6,4 → 10,2 /s | 0 % |
+| Bestellung bestätigen | 1.142 → 439 ms | 1.438 ms | **648 ms** | 794 ms | 6,4 → 10,2 /s | 0 % |
+| Bestellung mit Lieferanten-Position anlegen | 1.099 → 572 ms | 1.383 ms | **731 ms** | 953 ms | 6,2 → 9,8 /s | 0 % |
+| … bestätigen | 1.188 → 507 ms | 1.523 ms | **666 ms** | 918 ms | 6,2 → 9,8 /s | 0 % |
+| ein Kunde: anlegen | 944 → 587 ms | 1.153 ms | 722 ms | – | – | 0 % |
+| ein Kunde: bestätigen | 978 → 454 ms | 1.337 ms | 542 ms | – | – | 0 % |
+
+Ziel erreicht: kein Bestellweg über 1 s p95. Am knappsten ist „anlegen“ mit drei Lagerpositionen (975 ms).
+
+**Stress (20 parallel, ohne Pause):** anlegen p95 1.107 ms bei 22 /s (vorher 1.594 ms), bestätigen 706 ms (vorher 1.484 ms). Die Fehlerquoten (44 % / 39 %) sind wie am 28.11. fast nur `D1 DB is overloaded`, also die Kapazitätsgrenze der einen Datenbank, kein Fehler im Bestellweg.
+
+### Was geändert wurde
+
+| Änderung | Wirkung |
+|---|---|
+| `ordersRepo.save`: jedes Statement im Batch hängt per `WHERE EXISTS (… etag = ?)` an der Version, `UPDATE orders` steht als letztes | Der Fehler aus Punkt 3 ist behoben; `tests/repos/orders-update-race.spec.ts` zeigt das Rennen (auf dem alten Code standen danach die Positionen des Verlierers) |
+| `runChain`: interne Schritte im Speicher, **ein** Speichern je Anfrage, ohne Vorab-Lesen | anlegen 4×, bestätigen 3× (lesen + Batch) weniger |
+| Kunde, Tenant, Standardlager einmal je Kette; Artikel, Steuerregeln, Preise für alle Positionen gebündelt | je Position 4–5 Rundreisen weniger |
+| Antwort aus dem gespeicherten Stand; Bestätigen liest Auftrag und Vorgang gleichzeitig | 2–3 Lesezugriffe weniger |
+| Rechnungs-PDF nach der Antwort (`waitUntil`), Queue (120 s verzögert) und Sweeper als Rückfall, Anspruch `pending → issuing` gegen doppelte Rechnungen | bestätigen ohne die ~240 ms für PDF und R2 |
+
+**App-Vertrag:** Direkt nach dem Bestätigen ist `invoice` `{ available: false, status: "pending" }`, danach wie bisher mit Nummer (`status: "ready"`). Die App öffnet die Bestellung sofort nach dem Bestätigen. Deshalb wartet `GET /orders/:id` (und `/invoice`) bei frisch vorgemerkter Rechnung bis zu 3 s bzw. stellt sie selbst aus. Ihr Browser-Smoke („Rechnung öffnen“) ist damit grün. Anzeige „wird erstellt“ in der App: Issue #76.
+
+### Rechnungen unter Last
+
+Nach dem Stress-Lauf (200 bestätigte Aufträge geprüft):
+
+| Zeitpunkt | fertig | offen (`pending`) | in Arbeit (`issuing`) | gescheitert |
+|---|---|---|---|---|
+| ~1 min danach | 108 | 46 | 32 | 14 |
+| ~3 min danach (Queue-Rückfall nach 120 s) | 154 | 0 | 32 | 14 |
+| ~17 min danach (Sweeper, Anspruch nach 10 min verwaist) | 186 | 0 | 0 | 14 |
+
+Die 32 `issuing` waren Läufe, deren Ergebnis unter Überlast nicht mehr gespeichert werden konnte. Der Sweeper hat sie übernommen, `generateForOrder` lieferte dabei die schon erzeugte Rechnung zurück. Dass dabei keine zweite Rechnung je Auftrag entstand, sichert der Test (`customer-checkout.spec.ts`, zwei gleichzeitige Zustellungen). Auf Staging nachgezählt ist es nicht: Eine direkte D1-Abfrage war aus der Sitzung heraus nicht freigegeben. Die 14 gescheiterten scheiterten an `D1 DB is overloaded` beim Erzeugen. Das galt vorher genauso: Jeder Fehler hieß „Rechnung gescheitert“. Seit der Folge-PR gilt nur ein fachlicher Fehler als endgültig (Pflichtangaben fehlen, Auftrag/Tenant/Kunde fehlt). Alles andere geht zurück auf `pending` und wird bis zu 5-mal wiederholt.
 
 ## Wiederholen
 

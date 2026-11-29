@@ -42,11 +42,23 @@ function claimable(refs: Refs, nowMs: number): boolean {
  * (`pending → issuing`, versionsgeprüft über ordersRepo.save); nur wer ihn
  * bekommt, erzeugt die Rechnung.
  */
-export async function issueDeferredInvoice(env: Env, tenant_id: string, order_id: string): Promise<"issued" | "failed" | "skipped"> {
+/**
+ * Fehler, an denen eine Wiederholung nichts ändert: dann ist die Rechnung
+ * endgültig gescheitert (wie vorher: GH-PDF-001 im Plan, keine Rechnung).
+ * Alles andere — vor allem „D1 DB is overloaded“ unter Last (Lasttest
+ * 29.11.: 14 von 200 Rechnungen) — gibt den Anspruch zurück (`pending`);
+ * Queue-Rückfall bzw. Sweeper versuchen es erneut. generateForOrder bleibt je
+ * Auftrag idempotent.
+ */
+const PERMANENT_INVOICE_ERRORS = new Set(["GH-PDF-002", "GH-ORDER-001", "GH-TENANT-001", "GH-CUST-001"]);
+const MAX_TRANSIENT_ATTEMPTS = 5;
+
+export async function issueDeferredInvoice(env: Env, tenant_id: string, order_id: string): Promise<"issued" | "failed" | "retry" | "skipped"> {
   const db = getDb(env.DB);
 
   // 1. Anspruch nehmen.
   let claimedAt: string | null = null;
+  let attemptsBefore = 0;
   for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES && !claimedAt; attempt++) {
     const current = await ordersRepo.findById(db, tenant_id, order_id);
     if (!current) return "skipped";
@@ -57,6 +69,7 @@ export async function issueDeferredInvoice(env: Env, tenant_id: string, order_id
       await ordersRepo.save(db, tenant_id, order_id, current.etag,
         { ...current.doc, external_refs: { ...refs, invoice_status: "issuing", invoice_claimed_at: at } });
       claimedAt = at;
+      attemptsBefore = typeof refs.invoice_attempts === "number" ? refs.invoice_attempts : 0;
     } catch (err) {
       if (isCodedError(err) && err.code === "GH-ORDER-002") continue; // anderer war schneller oder Auftrag geändert
       throw err;
@@ -68,8 +81,8 @@ export async function issueDeferredInvoice(env: Env, tenant_id: string, order_id
   const { generateForOrder } = await import("./invoice");
   const started = new Date().toISOString();
   let patch: Refs;
-  let step: ExecutedStep;
-  let outcome: "issued" | "failed";
+  let step: ExecutedStep | null;
+  let outcome: "issued" | "failed" | "retry";
   try {
     const inv = await generateForOrder(env, { tenant_id, order_id });
     patch = { invoice_status: "ready", invoice_id: inv.id, invoice_number: inv.invoice_number, invoice_pdf_r2_key: inv.r2_key };
@@ -77,11 +90,22 @@ export async function issueDeferredInvoice(env: Env, tenant_id: string, order_id
       decision_reason: "invoice_generated", result_summary: { invoice_number: inv.invoice_number } } as ExecutedStep;
     outcome = "issued";
   } catch (err) {
-    patch = { invoice_status: "failed" };
-    step = { step_id: "step_invoice_issued", type: "generate_invoice", started_at: started, ended_at: new Date().toISOString(),
-      decision_reason: "invoice_generation_failed", result_summary: { error: err instanceof Error ? err.message : String(err) },
-      error_code: "GH-PDF-001" } as ExecutedStep;
-    outcome = "failed";
+    // Höchstens MAX_TRANSIENT_ATTEMPTS Versuche, damit ein Fehler, der nur wie
+    // ein vorübergehender aussieht, nicht ewig alle 5 min wiederkehrt.
+    const attempts = attemptsBefore + 1;
+    const permanent = (isCodedError(err) && PERMANENT_INVOICE_ERRORS.has(err.code)) || attempts >= MAX_TRANSIENT_ATTEMPTS;
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(JSON.stringify({ event: permanent ? "invoice.failed" : "invoice.retry_later", order_id, attempts, error: message.slice(0, 300) }));
+    if (permanent) {
+      patch = { invoice_status: "failed", invoice_attempts: attempts };
+      step = { step_id: "step_invoice_issued", type: "generate_invoice", started_at: started, ended_at: new Date().toISOString(),
+        decision_reason: "invoice_generation_failed", result_summary: { error: message }, error_code: "GH-PDF-001" } as ExecutedStep;
+      outcome = "failed";
+    } else {
+      patch = { invoice_status: "pending", invoice_attempts: attempts };
+      step = null;
+      outcome = "retry";
+    }
   }
 
   // 3. Ergebnis am Auftrag eintragen — nur solange der eigene Anspruch gilt.
@@ -94,7 +118,7 @@ export async function issueDeferredInvoice(env: Env, tenant_id: string, order_id
     const next: OrderDoc = {
       ...current.doc,
       external_refs: { ...rest, ...patch },
-      plan: { ...current.doc.plan, executed_steps: [...current.doc.plan.executed_steps, step] },
+      plan: step ? { ...current.doc.plan, executed_steps: [...current.doc.plan.executed_steps, step] } : current.doc.plan,
     };
     try {
       await ordersRepo.save(db, tenant_id, order_id, current.etag, next);
