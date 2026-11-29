@@ -4,6 +4,7 @@ import { getDb } from "../db/client";
 import { feed_runs, tenant_pricing_feeds } from "../db/schema/feeds";
 import { price_list_items, price_lists } from "../db/schema/pricing";
 import { newId } from "../lib/ids";
+import { bumpGeneration } from "../lib/read-cache";
 
 export interface FeedRow {
   sku_code: string;
@@ -137,6 +138,7 @@ export async function runFeed(env: Env, feed_id: string): Promise<RunFeedResult>
     const endedAt = new Date().toISOString();
     await db.update(feed_runs).set({ status: "success", rows_imported: imported, rows_skipped: skipped, drift_pct: driftPct, new_price_list_id: new_list_id, ended_at: endedAt }).where(eq(feed_runs.id, run_id));
     await db.update(tenant_pricing_feeds).set({ last_run_at: endedAt }).where(eq(tenant_pricing_feeds.id, feed_id));
+    await bumpGeneration(env, feed.tenant_id); // neue Standardliste: Kunden-Lesecache ungültig
     return { feed_id, status: "success", rows_imported: imported, rows_skipped: skipped, drift_pct: driftPct, new_price_list_id: new_list_id };
   } catch (err) {
     const endedAt = new Date().toISOString();

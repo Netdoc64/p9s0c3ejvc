@@ -9,6 +9,7 @@
 import type { Env } from "../env";
 import { newId } from "../lib/ids";
 import { listOffers, offerKey, type Offer } from "./offers";
+import { bumpGeneration } from "../lib/read-cache";
 
 export interface Rules {
   strategy: "cheapest" | "priority" | "fastest";
@@ -69,7 +70,16 @@ async function defaultPriceList(env: Env, tenantId: string, currency: string): P
 
 export interface RecomputeResult { products: number; priced: number; without_source: number; kept_manual: number }
 
+/** Quellenmix neu rechnen; danach ist der Kunden-Lesecache des Tenants ungültig (Bestand, Preise). */
 export async function recompute(env: Env, tenantId: string): Promise<RecomputeResult> {
+  try {
+    return await recomputeTenant(env, tenantId);
+  } finally {
+    await bumpGeneration(env, tenantId);
+  }
+}
+
+async function recomputeTenant(env: Env, tenantId: string): Promise<RecomputeResult> {
   const tenant = await env.DB.prepare("SELECT currency FROM tenants WHERE id = ?").bind(tenantId).first<{ currency: string }>();
   if (!tenant) return { products: 0, priced: 0, without_source: 0, kept_manual: 0 };
   const links = await env.DB.prepare("SELECT sku_id, provider, connection, source_ref, pack_factor FROM product_sources WHERE tenant_id = ? ORDER BY sku_id")
