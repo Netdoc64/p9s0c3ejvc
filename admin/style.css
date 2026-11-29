@@ -47,3 +47,7 @@ button:disabled { opacity: .65; cursor: default }
 .rules-form li { margin-bottom: .5rem }
 .rules-form li button { margin-inline: .35rem 0 }
 .rules-form [draggable=true] { cursor: grab }
+
+.webhook-review { margin-block: 1rem; overflow-wrap: anywhere }
+.webhook-review li + li { margin-top: .75rem }
+.webhook-review li button { margin: .35rem .35rem 0 0 }
