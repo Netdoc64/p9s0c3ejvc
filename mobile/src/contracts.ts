@@ -49,6 +49,7 @@ export interface Order {
   created_at: string;
   reservation_expires_at?: string;
   invoice_available: boolean;
+  invoice_pending?: boolean;
   issues?: { sku_id?: string; code: string }[];
 }
 
