@@ -53,7 +53,34 @@ function toCached(t: Tenant): CachedTenant {
   };
 }
 
+/**
+ * Kurzer Speicher je Isolat VOR KV (nur Staging/Production), mit gemeinsamer
+ * Ladung je Tenant. Grund (Lasttest 29.11., 40 Clients ohne Pause): Läuft der
+ * KV-Eintrag ab, hält KV am Rand auch das „nicht da“ fest, und bis dahin fragte
+ * JEDE Anfrage D1 — bei ~1.000 Anfragen/s „D1 DB is overloaded“. Gemerkt
+ * werden nur gefundene Tenants, höchstens MEMO_MS; eine Sperre oder Rotation
+ * wirkt damit bis zu MEMO_MS später (Rotation deckt der Doppel-Reader ab).
+ */
+const MEMO_MS = 10_000;
+const memo = new Map<string, { exp: number; t: CachedTenant }>();
+const loading = new Map<string, Promise<CachedTenant | null>>();
+const memoOn = (env: Env) => env.ENVIRONMENT === "staging" || env.ENVIRONMENT === "production";
+
 export async function getTenantById(env: Env, tenant_id: string): Promise<CachedTenant | null> {
+  if (!memoOn(env)) return loadTenantById(env, tenant_id);
+  const hit = memo.get(tenant_id);
+  if (hit && hit.exp > Date.now()) return hit.t;
+  const running = loading.get(tenant_id);
+  if (running) return running;
+  const p = loadTenantById(env, tenant_id).then((t) => {
+    if (t) memo.set(tenant_id, { exp: Date.now() + MEMO_MS, t }); else memo.delete(tenant_id);
+    return t;
+  }).finally(() => loading.delete(tenant_id));
+  loading.set(tenant_id, p);
+  return p;
+}
+
+async function loadTenantById(env: Env, tenant_id: string): Promise<CachedTenant | null> {
   try {
     const cached = await env.KV.get<CachedTenant>(byIdKey(tenant_id), "json");
     if (cached) return cached;
@@ -89,6 +116,7 @@ export async function getTenantBySlug(env: Env, slug: string): Promise<CachedTen
 }
 
 export async function invalidateTenant(env: Env, tenant_id: string, slug?: string): Promise<void> {
+  memo.delete(tenant_id);
   try {
     await env.KV.delete(byIdKey(tenant_id));
     if (slug) await env.KV.delete(bySlugKey(slug));
