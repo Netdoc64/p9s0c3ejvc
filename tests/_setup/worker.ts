@@ -1,5 +1,5 @@
 import { ReturnsSupplierInbox as Inbox } from "../../src/index";
-export { default } from "../../src/index";
+import worker from "../../src/index";
 export * from "../../src/index";
 
 const lost = new Set<string>();
@@ -17,3 +17,14 @@ export class ReturnsSupplierInbox extends Inbox {
     return response;
   }
 }
+
+// Kein echter Queue-Consumer im Testlauf: er arbeitete Nachrichten früherer Tests
+// (Outbox, Rechnungen) im Hintergrund ab, während die isolierte Test-Datenbank
+// schon wechselte („Failed to pop isolated storage“). Tests rufen queueHandler
+// bzw. issueDeferredInvoice selbst auf.
+export default {
+  ...worker,
+  async queue(batch: MessageBatch<unknown>): Promise<void> {
+    for (const m of batch.messages) m.ack();
+  },
+};

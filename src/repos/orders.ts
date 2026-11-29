@@ -1,4 +1,4 @@
-import { and, desc, eq, lt, gt } from "drizzle-orm";
+import { and, desc, eq, lt, gt, sql } from "drizzle-orm";
 import type { DB } from "../db/client";
 import { orders, order_lines, type OrderRow } from "../db/schema/orders";
 import { outbox_events } from "../db/schema/webhooks";
@@ -40,11 +40,15 @@ export async function computeEtag(doc: OrderDoc): Promise<string> {
   return sha256Hex(canonicalize(doc));
 }
 
-export async function create(db: DB, doc: OrderDoc): Promise<{ doc: OrderDoc; etag: string }> {
-  const parsed = OrderDocSchema.parse(doc);
+export async function create(db: DB, doc: OrderDoc): Promise<UpdateResult> {
+  // Wartende Outbox-Events (emit_event in der ersten Kette) im selben Batch.
+  const { doc: cleanDoc, events: pendingEmits } = extractPendingEmits(doc);
+  const parsed = OrderDocSchema.parse(cleanDoc);
   const etag = await computeEtag(parsed);
   const now = new Date().toISOString();
-  await db.insert(orders).values({
+  // Auftrag und Positionen in EINEM Batch (eine Rundreise, alles oder nichts).
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const stmts: any[] = [db.insert(orders).values({
     id: parsed.meta.id,
     tenant_id: parsed.meta.tenant_id,
     customer_id: parsed.customer_id,
@@ -67,9 +71,11 @@ export async function create(db: DB, doc: OrderDoc): Promise<{ doc: OrderDoc; et
     etag,
     created_at: now,
     updated_at: now,
-  });
-  if (parsed.lines.length > 0) {
-    await db.insert(order_lines).values(parsed.lines.map((l) => ({
+  })];
+  // Je Position ein INSERT: D1 erlaubt höchstens 100 gebundene Parameter je
+  // Statement, ein mehrzeiliges VALUES (13 je Zeile) überschreitet das ab 8 Positionen.
+  for (const l of parsed.lines) {
+    stmts.push(db.insert(order_lines).values({
       id: newId("event"),
       order_id: parsed.meta.id,
       line_no: l.line_no,
@@ -84,9 +90,19 @@ export async function create(db: DB, doc: OrderDoc): Promise<{ doc: OrderDoc; et
       reservation_id: l.reservation_id ?? null,
       resolution: JSON.stringify(l.resolution),
       created_at: now,
-    })));
+    }));
   }
-  return { doc: parsed, etag };
+  const emittedIds: string[] = [];
+  for (const evt of pendingEmits) {
+    const event_id = newId("event");
+    emittedIds.push(event_id);
+    stmts.push(db.insert(outbox_events).values({
+      id: event_id, tenant_id: parsed.meta.tenant_id, topic: evt.topic, aggregate_id: parsed.meta.id,
+      payload: JSON.stringify(evt.payload), status: "pending", attempt: 0, created_at: now,
+    }));
+  }
+  await db.batch(stmts as [typeof stmts[number], ...typeof stmts]);
+  return { doc: parsed, etag, emitted_event_ids: emittedIds };
 }
 
 export async function findById(db: DB, tenant_id: string, id: string): Promise<{ doc: OrderDoc; etag: string } | null> {
@@ -159,73 +175,60 @@ export interface UpdateResult {
 export async function update(db: DB, tenant_id: string, id: string, expected_etag: string, mutator: (doc: OrderDoc) => OrderDoc | Promise<OrderDoc>): Promise<UpdateResult> {
   const current = await requireById(db, tenant_id, id);
   if (current.etag !== expected_etag) throw new CodedError("GH-ORDER-002");
-  const mutated = await mutator(current.doc);
+  return save(db, tenant_id, id, expected_etag, await mutator(current.doc));
+}
 
+/**
+ * Schreibt `doc` als neuen Stand, wenn der Auftrag noch die Version
+ * `expected_etag` trägt — OHNE Vorab-Lesen. Für Aufrufer, die den Stand schon
+ * kennen (Orchestrator-Kette, Kunden-Bestätigung).
+ *
+ * JEDES Statement im Batch hängt an der Version, nicht nur das UPDATE des
+ * Auftrags: Positionen und Outbox-Einträge werden per `WHERE EXISTS (… etag = ?)`
+ * nur geschrieben, solange der Auftrag den erwarteten Stand hat, und das UPDATE
+ * des Auftrags (das die Version weiterdreht) steht als LETZTES im Batch. Bis
+ * 2026-11-29 lief `DELETE/INSERT order_lines` und der Outbox-Insert auch beim
+ * Verlierer zweier gleichzeitiger Änderungen: der überschrieb die Positionen
+ * des Gewinners und legte Events an, bevor `GH-ORDER-002` kam
+ * (docs/lasttest-2026-11.md, Test: tests/repos/orders-update-race.spec.ts).
+ * D1.batch ist eine Transaktion; alle Statements sehen also denselben Stand.
+ */
+export async function save(db: DB, tenant_id: string, id: string, expected_etag: string, doc: OrderDoc): Promise<UpdateResult> {
   // Pending outbox-events extrahieren — diese werden ATOMIC mit dem UPDATE inserted.
-  const { doc: cleanDoc, events: pendingEmits } = extractPendingEmits(mutated);
+  const { doc: cleanDoc, events: pendingEmits } = extractPendingEmits(doc);
   const validated = OrderDocSchema.parse(cleanDoc);
   const new_etag = await computeEtag(validated);
   const now = new Date().toISOString();
   const emittedIds: string[] = [];
 
-  // Build atomic batch: UPDATE orders + DELETE order_lines + INSERT order_lines + INSERT outbox_events
+  const stillAt = sql`EXISTS (SELECT 1 FROM orders WHERE id = ${id} AND tenant_id = ${tenant_id} AND etag = ${expected_etag})`;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const stmts: any[] = [];
-  stmts.push(buildOrderUpdateStmt(db, id, expected_etag, validated, new_etag, now));
-  stmts.push(db.delete(order_lines).where(eq(order_lines.order_id, id)));
-  if (validated.lines.length > 0) {
-    stmts.push(db.insert(order_lines).values(validated.lines.map((l) => ({
-      id: newId("event"),
-      order_id: id,
-      line_no: l.line_no,
-      sku_id: l.sku_id,
-      warehouse_id: l.warehouse_id ?? null,
-      qty: l.qty,
-      unit_price_cents: l.unit_price_cents ?? null,
-      tax_scheme: l.tax_scheme ?? null,
-      tax_rate_pct: l.tax_rate_pct ?? null,
-      tax_rule_id: l.tax_rule_id ?? null,
-      line_total_cents: l.line_total_cents ?? null,
-      reservation_id: l.reservation_id ?? null,
-      resolution: JSON.stringify(l.resolution),
-      created_at: now,
-    }))));
+  stmts.push(db.delete(order_lines).where(and(eq(order_lines.order_id, id), stillAt)));
+  for (const l of validated.lines) {
+    // Spaltenfolge = Tabellendefinition (drizzle setzt beim INSERT … SELECT alle Spalten).
+    stmts.push(db.insert(order_lines).select(sql`SELECT ${newId("event")}, ${id}, ${l.line_no}, ${l.sku_id}, ${l.warehouse_id ?? null}, ${l.qty}, ${l.unit_price_cents ?? null},
+        ${l.tax_scheme ?? null}, ${l.tax_rate_pct ?? null}, ${l.tax_rule_id ?? null}, ${l.line_total_cents ?? null},
+        ${l.reservation_id ?? null}, ${JSON.stringify(l.resolution)}, ${now}
+      WHERE ${stillAt}`));
   }
   for (const evt of pendingEmits) {
     const event_id = newId("event");
     emittedIds.push(event_id);
-    stmts.push(db.insert(outbox_events).values({
-      id: event_id,
-      tenant_id,
-      topic: evt.topic,
-      aggregate_id: id,
-      payload: JSON.stringify(evt.payload),
-      status: "pending",
-      attempt: 0,
-      created_at: now,
-    }));
+    stmts.push(db.insert(outbox_events).select(sql`SELECT ${event_id}, ${tenant_id}, ${evt.topic}, ${id}, ${JSON.stringify(evt.payload)}, 'pending', 0, ${now}, NULL, NULL
+      WHERE ${stillAt}`));
   }
+  // Als LETZTES: erst jetzt dreht die Version weiter.
+  stmts.push(buildOrderUpdateStmt(db, tenant_id, id, expected_etag, validated, new_etag, now));
 
-  // D1.batch ist atomar (alle oder keiner). drizzle-d1 exposes db.batch([...]).
-  // #Q-003: Production muss db.batch nutzen; Fallback ist nur für In-Memory-Tests.
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const dbAny = db as any;
-  if (typeof dbAny.batch === "function") {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const results = await dbAny.batch(stmts) as Array<{ meta?: { rows_written?: number; changes?: number } } | unknown>;
-    const first = results[0] as { meta?: { changes?: number } } | undefined;
-    if (first?.meta && typeof first.meta.changes === "number" && first.meta.changes === 0) {
-      throw new CodedError("GH-ORDER-002");
-    }
-  } else {
-    // Test-Fallback: sequenziell. Production MUST haben db.batch.
-    for (const s of stmts) await s;
-  }
+  const results = await db.batch(stmts as [typeof stmts[number], ...typeof stmts]) as Array<{ meta?: { changes?: number } }>;
+  const last = results[results.length - 1];
+  if (!last?.meta || last.meta.changes !== 1) throw new CodedError("GH-ORDER-002");
 
   return { doc: validated, etag: new_etag, emitted_event_ids: emittedIds };
 }
 
-function buildOrderUpdateStmt(db: DB, id: string, expected_etag: string, validated: OrderDoc, new_etag: string, now: string) {
+function buildOrderUpdateStmt(db: DB, tenant_id: string, id: string, expected_etag: string, validated: OrderDoc, new_etag: string, now: string) {
   return db.update(orders).set({
     state_current: validated.state.current,
     total_cents: validated.totals.total_cents,
@@ -242,7 +245,7 @@ function buildOrderUpdateStmt(db: DB, id: string, expected_etag: string, validat
     state_history: JSON.stringify(validated.state.history),
     etag: new_etag,
     updated_at: now,
-  }).where(and(eq(orders.id, id), eq(orders.etag, expected_etag)));
+  }).where(and(eq(orders.id, id), eq(orders.tenant_id, tenant_id), eq(orders.etag, expected_etag)));
 }
 
 export interface ListParams {

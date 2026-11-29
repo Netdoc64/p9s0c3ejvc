@@ -24,6 +24,7 @@ import { resolvePricingFromDb } from "../services/pricing-resolver";
 import { newId } from "../lib/ids";
 import { isSettled, readOperation, runOperation, settlePending, type CheckoutOperation } from "../services/customer-order-operations";
 import * as orders from "../services/customer-orders";
+import { awaitFreshInvoice } from "../services/invoice-async";
 import { availableQuantities } from "../sourcing/availability";
 
 export const customerApiRoutes = new Hono<AppContext>();
@@ -159,8 +160,8 @@ customerApiRoutes.post("/orders", async (c) => {
   // Kein Rückgriff auf einen offenen Entwurf: ein neuer Warenkorb ist ein neuer
   // Auftrag. Die Wiederaufnahme nach Antwortverlust läuft über operation_id.
   const result = await checkout(c, s, operation_id, { kind: "draft", order_id: id }, lines, async () => {
-    const doc = await orders.createDraft(c.env, s, lines, "mobile_app", id);
-    return viewOrder(c, s, doc.meta.id);
+    // Ansicht aus dem soeben gespeicherten Stand, ohne den Auftrag erneut zu lesen.
+    return viewRecord(c, s, await orders.createDraftRecord(c.env, s, lines, "mobile_app", id));
   });
   return c.json(result, 201);
 });
@@ -177,12 +178,20 @@ async function checkout<T>(
 }
 
 async function viewOrder(c: Context<AppContext>, s: orders.CustomerSession, id: string) {
-  const { doc, etag } = await orders.requireOwn(c.env, s, id);
-  const view = await orders.view(c.env, s, doc);
+  return viewRecord(c, s, await orders.requireOwn(c.env, s, id));
+}
+
+/** Reservierung läuft zwei Stunden nach dem Reservierungsschritt ab (nur solange unbestätigt). */
+function reservationExpiry(doc: Awaited<ReturnType<typeof orders.requireOwn>>["doc"]): string | undefined {
   const reserved = doc.plan.executed_steps.find((step) => step.type === "reserve_stock" && !step.error_code);
-  const expires = reserved && doc.state.current === "awaiting_confirmation"
+  return reserved && doc.state.current === "awaiting_confirmation"
     ? new Date(Date.parse(reserved.started_at) + 7_200_000).toISOString() : undefined;
-  return { ...view, revision: etag, reservation_expires_at: expires };
+}
+
+/** Kundenansicht aus einem eigenen, schon geladenen Stand (Eigentum prüft der Aufrufer). */
+async function viewRecord(c: Context<AppContext>, s: orders.CustomerSession, { doc, etag }: Awaited<ReturnType<typeof orders.requireOwn>>) {
+  const view = await orders.view(c.env, s, doc);
+  return { ...view, revision: etag, reservation_expires_at: reservationExpiry(doc) };
 }
 
 const ConfirmBody = z.object({ operation_id: OperationId.optional(), expected_revision: z.string().min(1).max(128).optional() }).strict();
@@ -194,17 +203,22 @@ customerApiRoutes.post("/orders/:id/confirm", async (c) => {
   if (!parsed.success) throw new CodedError("GH-INPUT-001");
   const { operation_id, expected_revision } = parsed.data;
   if (operation_id && !expected_revision) throw new CodedError("GH-INPUT-001", { field: "expected_revision" });
-  const current = await viewOrder(c, s, id);
-  if (operation_id && !await readOperation(c.env, s, operation_id)) {
-    if (expected_revision !== current.revision) throw new CodedError("GH-ORDER-002");
-    if (current.reservation_expires_at && Date.parse(current.reservation_expires_at) <= Date.now()) {
+  // Auftrag und Vorgang gleichzeitig lesen (unabhängig). Der gelesene Stand geht
+  // an confirmRecord weiter; ist er beim Speichern veraltet, greift die Versions-
+  // prüfung des ganzen Batches (GH-ORDER-002) — ein erneutes Lesen spart das nicht.
+  const [current, operation] = await Promise.all([
+    orders.requireOwn(c.env, s, id),
+    operation_id ? readOperation(c.env, s, operation_id) : Promise.resolve(null),
+  ]);
+  if (operation_id && !operation) {
+    if (expected_revision !== current.etag) throw new CodedError("GH-ORDER-002");
+    const expires = reservationExpiry(current.doc);
+    if (expires && Date.parse(expires) <= Date.now()) {
       throw new CodedError("GH-STOCK-002");
     }
   }
-  return c.json(await checkout(c, s, operation_id, { kind: "confirm", order_id: id }, { id, expected_revision }, async () => {
-    await orders.confirm(c.env, s, id, expected_revision);
-    return viewOrder(c, s, id);
-  }));
+  return c.json(await checkout(c, s, operation_id, { kind: "confirm", order_id: id }, { id, expected_revision }, async () =>
+    viewRecord(c, s, await orders.confirmRecord(c.env, s, id, expected_revision, current, (p) => c.executionCtx.waitUntil(p)))));
 });
 
 const CancelBody = z.object({ reason: z.string().max(200).optional(), operation_id: OperationId.optional() }).strict();
@@ -242,8 +256,21 @@ customerApiRoutes.get("/orders", async (c) => {
 
 customerApiRoutes.get("/orders/:id", async (c) => {
   const s = session(c, "read");
-  return c.json(await viewOrder(c, s, c.req.param("id")));
+  return c.json(await viewRecord(c, s, await ownWithFreshInvoice(c, s, c.req.param("id"))));
 });
+
+/**
+ * Eigener Auftrag; ist seine Rechnung eben erst vorgemerkt (Bestätigung vor
+ * Sekunden), wird kurz auf sie gewartet bzw. sie hier ausgestellt
+ * (services/invoice-async.ts → awaitFreshInvoice). Eigentum zuerst.
+ */
+async function ownWithFreshInvoice(c: Context<AppContext>, s: orders.CustomerSession, id: string) {
+  const record = await orders.requireOwn(c.env, s, id);
+  if (await awaitFreshInvoice(c.env, s.tenant_id, id, record.doc.external_refs as Record<string, unknown>)) {
+    return orders.requireOwn(c.env, s, id);
+  }
+  return record;
+}
 
 customerApiRoutes.get("/order-operations/:id", async (c) => {
   const s = session(c, "read");
@@ -264,7 +291,7 @@ customerApiRoutes.get("/order-operations/:id", async (c) => {
 
 customerApiRoutes.get("/orders/:id/invoice", async (c) => {
   const s = session(c, "read");
-  const r = await orders.requireOwn(c.env, s, c.req.param("id"));
+  const r = await ownWithFreshInvoice(c, s, c.req.param("id"));
   const refs = r.doc.external_refs as Record<string, unknown>;
   const key = refs.invoice_pdf_r2_key;
   if (typeof key !== "string" || !key) throw new CodedError("GH-PDF-003");

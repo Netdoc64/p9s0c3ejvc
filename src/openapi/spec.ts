@@ -1220,7 +1220,11 @@ const CUSTOMER_ORDER_VIEW: JsonSchema = {
       unit_price_cents: { type: ["integer", "null"] }, tax_rate_pct: { type: ["number", "null"] }, line_total_cents: { type: ["integer", "null"] },
     } } },
     totals: { type: "object", properties: { subtotal_cents: { type: "integer" }, tax_cents: { type: "integer" }, total_cents: { type: "integer" } } },
-    invoice: { type: ["object", "null"], properties: { number: { type: "string" }, available: { type: "boolean" } } },
+    invoice: {
+      type: ["object", "null"],
+      description: "Seit 2026-11-29 entsteht die Rechnung nach der Bestätigung im Hintergrund (meist binnen Sekunden): bis dahin `{ available: false, status: \"pending\" }`, danach `{ number, available: true, status: \"ready\" }`. `null`: keine Rechnung (nicht bestätigt oder Ausstellung gescheitert).",
+      properties: { number: { type: "string" }, available: { type: "boolean" }, status: { type: "string", enum: ["pending", "ready"] } },
+    },
     allowed_actions: { type: "array", items: { type: "string", enum: ["confirm", "cancel"] }, description: "Was der Kunde jetzt tun kann. Bestätigte Bestellungen storniert nur der Händler." },
     blocking: { type: "array", items: { type: "object", properties: { code: { type: "string" }, detail: { type: "string" }, line_no: { type: "integer" } } }, description: "Gründe bei state=on_hold, z.B. GH-FEFO-001 (zu wenig Bestand mit Restlaufzeit)." },
   },
@@ -1305,7 +1309,7 @@ paths["/v1/customer/orders/{id}"] = {
 };
 
 paths["/v1/customer/orders/{id}/confirm"] = {
-  post: { ...CUST_COMMON, summary: "Entwurf bestätigen: Bestand verbuchen, Event, Rechnung", operationId: "customerConfirmOrder", parameters: [...CLIENT_HEADERS, ORDER_ID_PARAM, IDEMPOTENCY_HEADER],
+  post: { ...CUST_COMMON, summary: "Entwurf bestätigen: Bestand verbuchen, Event; Rechnung folgt im Hintergrund (invoice.status = pending)", operationId: "customerConfirmOrder", parameters: [...CLIENT_HEADERS, ORDER_ID_PARAM, IDEMPOTENCY_HEADER],
     requestBody: { required: false, content: { "application/json": { schema: {
       type: "object", properties: { operation_id: CHECKOUT_OPERATION, expected_revision: { type: "string", minLength: 1, maxLength: 128 } },
       dependentRequired: { operation_id: ["expected_revision"] },

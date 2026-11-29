@@ -195,9 +195,10 @@ async function callTool(c: import("hono").Context<AppContext>, auth: AuthCtx, na
   }
 
   if (name === "confirm_order") {
-    const doc = await customerOrders.confirm(c.env, s, input.order_id as string);
+    const doc = await customerOrders.confirm(c.env, s, input.order_id as string, undefined, (p) => c.executionCtx.waitUntil(p));
     const v = await customerOrders.view(c.env, s, doc);
-    return { doc: v, summary: `Bestellung ${v.id} bestätigt${v.invoice ? `, Rechnung ${v.invoice.number}` : ""}.` };
+    const invoice = v.invoice?.available ? `, Rechnung ${v.invoice.number}` : v.invoice?.status === "pending" ? ", Rechnung wird erstellt" : "";
+    return { doc: v, summary: `Bestellung ${v.id} bestätigt${invoice}.` };
   }
 
   if (name === "cancel_order") {

@@ -16,16 +16,15 @@
  *    ein neues internes Feld bleibt drinnen, bis es jemand ausdrücklich freigibt.
  */
 import type { Env } from "../env";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { getDb } from "../db/client";
-import { tenants } from "../db/schema/tenants";
 import { products } from "../db/schema/products";
-import * as customersRepo from "../repos/customers";
 import * as ordersRepo from "../repos/orders";
 import { CodedError } from "../errors/catalog";
 import { canTransition, type OrderDoc, type OrderState } from "../schemas/order";
 import { newId } from "../lib/ids";
-import { runNextStep } from "../orchestrator";
+import { runChain, type Background } from "../orchestrator";
+import { memoCustomer, memoDefaultWarehouse, memoTenant, type ChainMemo } from "../orchestrator/handlers";
 
 export interface CustomerSession { tenant_id: string; customer_id: string }
 
@@ -44,7 +43,12 @@ export interface CustomerOrderView {
     line_total_cents: number | null;
   }>;
   totals: { subtotal_cents: number; tax_cents: number; total_cents: number };
-  invoice: { number: string; available: true } | null;
+  /**
+   * `available: true` = PDF abrufbar. Seit 2026-11-29 entsteht die Rechnung nach
+   * der Bestätigung im Hintergrund: bis dahin `{ available: false, status: "pending" }`
+   * (abwärtskompatibel: wer nur `available === true` prüft, sieht „noch nicht da“).
+   */
+  invoice: { number: string; available: true; status: "ready" } | { available: false; status: "pending" } | null;
   /** Was der Kunde mit dieser Bestellung jetzt tun kann. */
   allowed_actions: Array<"confirm" | "cancel">;
   /** Warum eine Bestellung angehalten ist — Code und lesbarer Grund je Position. */
@@ -85,7 +89,8 @@ export function toCustomerView(doc: OrderDoc, names: Record<string, string> = {}
       line_total_cents: l.line_total_cents ?? null,
     })),
     totals: { subtotal_cents: doc.totals.subtotal_cents, tax_cents: doc.totals.tax_cents, total_cents: doc.totals.total_cents },
-    invoice: invoiceNumber ? { number: invoiceNumber, available: true } : null,
+    invoice: invoiceNumber ? { number: invoiceNumber, available: true, status: "ready" }
+      : refs.invoice_status === "pending" ? { available: false, status: "pending" } : null,
     allowed_actions: allowedActions(doc.state.current),
     blocking: doc.issues.blocking.map((b) => ({ code: b.code, ...(b.detail ? { detail: b.detail } : {}), ...(b.line_no ? { line_no: b.line_no } : {}) })),
   };
@@ -120,9 +125,28 @@ export async function createDraft(
   channel: "mobile_app" | "mcp",
   order_id = newId("order"),
 ): Promise<OrderDoc> {
-  const db = getDb(env.DB);
-  const customer = await customersRepo.requireById(db, s.tenant_id, s.customer_id);
-  const trow = (await db.select().from(tenants).where(and(eq(tenants.id, s.tenant_id), isNull(tenants.deleted_at))).limit(1))[0];
+  return (await createDraftRecord(env, s, lines, channel, order_id)).doc;
+}
+
+/**
+ * Entwurf anlegen und bis zur Bestätigung durchrechnen — mit EINEM Speichern
+ * am Ende (runChain legt den Auftrag samt Positionen erst dann an). Kunde,
+ * Tenant und Standardlager werden einmal und gleichzeitig geladen und an die
+ * Kette weitergereicht.
+ */
+export async function createDraftRecord(
+  env: Env,
+  s: CustomerSession,
+  lines: Array<{ sku_id: string; qty: number }>,
+  channel: "mobile_app" | "mcp",
+  order_id = newId("order"),
+): Promise<{ doc: OrderDoc; etag: string }> {
+  const memo: ChainMemo = {};
+  const [customer, trow] = await Promise.all([
+    memoCustomer(env, s.tenant_id, s.customer_id, memo),
+    memoTenant(env, s.tenant_id, memo),
+    memoDefaultWarehouse(env, s.tenant_id, memo),
+  ]);
   if (!trow) throw new CodedError("GH-TENANT-001");
   const now = new Date().toISOString();
   const doc: OrderDoc = {
@@ -145,32 +169,46 @@ export async function createDraft(
     gates_log: {},
     audit: {},
   };
-  const created = await ordersRepo.create(db, doc);
-  const result = await runNextStep(env, s.tenant_id, order_id, undefined, created);
-  return result.doc;
+  const result = await runChain(env, { doc, etag: null }, { memo });
+  return { doc: result.doc, etag: result.etag };
 }
 
-export async function confirm(env: Env, s: CustomerSession, order_id: string, expectedRevision?: string): Promise<OrderDoc> {
-  const current = await requireOwn(env, s, order_id);
+export async function confirm(env: Env, s: CustomerSession, order_id: string, expectedRevision?: string, background?: Background): Promise<OrderDoc> {
+  return (await confirmRecord(env, s, order_id, expectedRevision, undefined, background)).doc;
+}
+
+/**
+ * Bestätigen: Bestand buchen, Event, Rechnung VORMERKEN — und einmal speichern.
+ * `known` ist ein soeben gelesener, eigener Stand (spart das erneute Lesen);
+ * ist er veraltet, scheitert das Speichern an der Version (GH-ORDER-002).
+ * Die Rechnung (PDF + R2) entsteht danach (services/invoice-async.ts): mit
+ * `background` (ctx.waitUntil) direkt nach der Antwort, sonst über die Queue.
+ */
+export async function confirmRecord(
+  env: Env, s: CustomerSession, order_id: string, expectedRevision?: string, known?: { doc: OrderDoc; etag: string },
+  background?: Background,
+): Promise<{ doc: OrderDoc; etag: string }> {
+  const current = known && known.doc.meta.id === order_id && known.doc.meta.tenant_id === s.tenant_id && known.doc.customer_id === s.customer_id
+    ? known : await requireOwn(env, s, order_id);
   if (expectedRevision && current.etag !== expectedRevision) throw new CodedError("GH-ORDER-002");
   if (current.doc.plan.next_steps.length > 0) throw new CodedError("GH-STATE-001");
   if (current.doc.state.current !== "awaiting_confirmation") {
     throw new CodedError("GH-STATE-001", { from: current.doc.state.current, to: "confirmed" });
   }
-  const db = getDb(env.DB);
   const t = Date.now();
-  await ordersRepo.update(db, s.tenant_id, order_id, current.etag, (doc) => ({
-    ...doc,
+  const planned: OrderDoc = {
+    ...current.doc,
     plan: {
-      ...doc.plan,
+      ...current.doc.plan,
       next_steps: [
         { id: `step_commit_${t}`, type: "commit_stock" as const, args: {} },
         { id: `step_event_confirmed_${t}`, type: "emit_event" as const, args: { topic: "order.confirmed.v1" } },
-        { id: `step_invoice_${t}`, type: "generate_invoice" as const, args: {} },
+        { id: `step_invoice_${t}`, type: "generate_invoice" as const, args: { defer: true } },
       ],
     },
-  }));
-  return (await runNextStep(env, s.tenant_id, order_id)).doc;
+  };
+  const result = await runChain(env, { doc: planned, etag: current.etag, dirty: true }, { background });
+  return { doc: result.doc, etag: result.etag };
 }
 
 export async function cancel(env: Env, s: CustomerSession, order_id: string, reason?: string): Promise<OrderDoc> {
@@ -178,17 +216,16 @@ export async function cancel(env: Env, s: CustomerSession, order_id: string, rea
   if (!allowedActions(current.doc.state.current).includes("cancel")) {
     throw new CodedError("GH-STATE-001", { from: current.doc.state.current, to: "cancelled" });
   }
-  const db = getDb(env.DB);
   const t = Date.now();
-  await ordersRepo.update(db, s.tenant_id, order_id, current.etag, (doc) => ({
-    ...doc,
+  const planned: OrderDoc = {
+    ...current.doc,
     plan: {
-      ...doc.plan,
+      ...current.doc.plan,
       next_steps: [
         { id: `step_release_${t}`, type: "release_stock" as const, args: { reason: reason ?? "cancelled_by_customer" } },
         { id: `step_event_cancelled_${t}`, type: "emit_event" as const, args: { topic: "order.cancelled.v1" } },
       ],
     },
-  }));
-  return (await runNextStep(env, s.tenant_id, order_id)).doc;
+  };
+  return (await runChain(env, { doc: planned, etag: current.etag, dirty: true })).doc;
 }

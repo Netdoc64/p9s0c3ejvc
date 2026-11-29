@@ -1,5 +1,6 @@
 import type { Env, QueueMessage } from "../env";
 import { runStockRebuild } from "../services/stock-rebuild-run";
+import { issueDeferredInvoice } from "../services/invoice-async";
 import { deliverEvent } from "../services/outbox";
 import { isCodedError } from "../errors/catalog";
 
@@ -22,6 +23,8 @@ export async function queueHandler(batch: MessageBatch<QueueMessage>, env: Env):
       const body = msg.body;
       if ("kind" in body && body.kind === "stock_rebuild") {
         await runStockRebuild(env, body);
+      } else if ("kind" in body && body.kind === "invoice") {
+        await issueDeferredInvoice(env, body.tenant_id, body.order_id);
       } else if ("event_id" in body && body.event_id) {
         await deliverEvent(env, body.event_id);
       }

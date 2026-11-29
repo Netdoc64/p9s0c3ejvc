@@ -4,7 +4,7 @@ export interface Env {
   DB: D1Database;
   KV: KVNamespace;
   ASSETS: R2Bucket;
-  OUTBOX_QUEUE: Queue<OutboxMessage>;
+  OUTBOX_QUEUE: Queue<QueueMessage>;
   STOCK_DO: DurableObjectNamespace;
   // #C-012: Pflicht-Bindings (vorher optional fürs Test-Setup; Tests sollten mocks bereitstellen).
   CRON_LOCK_DO: DurableObjectNamespace;
@@ -73,7 +73,14 @@ export interface StockRebuildMessage {
   targets?: import("./services/stock-rebuild").StockTarget[];
 }
 
-export type QueueMessage = OutboxMessage | StockRebuildMessage;
+/** Rechnung zu einem bestätigten Auftrag erzeugen (aufgeschoben aus der Bestätigung). */
+export interface InvoiceMessage {
+  kind: "invoice";
+  tenant_id: string;
+  order_id: string;
+}
+
+export type QueueMessage = OutboxMessage | StockRebuildMessage | InvoiceMessage;
 
 export type AppContext = {
   Bindings: Env;
