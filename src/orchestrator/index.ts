@@ -3,6 +3,7 @@ import type { OrderDoc } from "../schemas/order";
 import * as ordersRepo from "../repos/orders";
 import { getDb } from "../db/client";
 import { HANDLERS, type ChainMemo } from "./handlers";
+
 import { isInternalStep } from "./state-machine";
 
 const MAX_AUTO_CHAIN_STEPS = 20;
@@ -43,8 +44,16 @@ export interface ChainStart {
  * Speichern: Queue-Push (best-effort; der Sweeper holt nach), ebenso für
  * Nachrichten, die Schritte erst nach dem Speichern abschicken (`after_commit`).
  */
+/**
+ * `background`: ctx.waitUntil der Anfrage. Ist er da, läuft eine vorgemerkte
+ * Rechnung direkt nach der Antwort an (die App öffnet sie oft sofort, die Queue
+ * sammelt bis zu 30 s); die Queue-Nachricht geht dann verzögert als Rückfall.
+ */
+export type Background = (p: Promise<unknown>) => void;
+const INVOICE_FALLBACK_DELAY_SEC = 120;
+
 export async function runChain(
-  env: Env, start: ChainStart, opts: { max_steps?: number; memo?: ChainMemo } = {},
+  env: Env, start: ChainStart, opts: { max_steps?: number; memo?: ChainMemo; background?: Background } = {},
 ): Promise<{ doc: OrderDoc; etag: string; steps_executed: number }> {
   const db = getDb(env.DB);
   const { tenant_id, id: order_id } = start.doc.meta;
@@ -96,22 +105,31 @@ export async function runChain(
     // das, gewinnt der ursprüngliche Fehler.
     let flushed = false;
     try { await flush(); flushed = true; } catch { /* ursprünglicher Fehler zählt */ }
-    await pushAll(env, emitted, flushed ? [...afterCommit, ...pendingAfter] : afterCommit);
+    await pushAll(env, emitted, flushed ? [...afterCommit, ...pendingAfter] : afterCommit, opts.background);
     throw err;
   }
   await flush();
   afterCommit.push(...pendingAfter);
-  await pushAll(env, emitted, afterCommit);
+  await pushAll(env, emitted, afterCommit, opts.background);
 
   return { doc, etag: savedEtag as string, steps_executed: chained };
 }
 
-async function pushAll(env: Env, event_ids: string[], messages: QueueMessage[]): Promise<void> {
+async function pushAll(env: Env, event_ids: string[], messages: QueueMessage[], background?: Background): Promise<void> {
   // Post-commit-Queue-Push (best-effort). Sweeper-Cron holt zurückgebliebene Events
   // (outbox-sweep) bzw. offene Rechnungen (invoice_status = pending) nach.
   const all: QueueMessage[] = [...event_ids.map((event_id) => ({ event_id }) as QueueMessage), ...messages];
   await Promise.all(all.map(async (m) => {
-    try { await env.OUTBOX_QUEUE.send(m); } catch { /* sweeper picks up */ }
+    const invoiceNow = background && "kind" in m && m.kind === "invoice";
+    if (invoiceNow) {
+      const { issueDeferredInvoice } = await import("../services/invoice-async");
+      background(issueDeferredInvoice(env, m.tenant_id, m.order_id).catch((err) => {
+        console.error(JSON.stringify({ event: "invoice.background_error", order_id: m.order_id, error: err instanceof Error ? err.message : String(err) }));
+      }));
+    }
+    try {
+      await env.OUTBOX_QUEUE.send(m, invoiceNow ? { delaySeconds: INVOICE_FALLBACK_DELAY_SEC } : undefined);
+    } catch { /* sweeper picks up */ }
   }));
 }
 

@@ -13,11 +13,6 @@ export default defineWorkersConfig({
         miniflare: {
           compatibilityDate: "2025-01-09",
           compatibilityFlags: ["nodejs_compat"],
-          // Kein echter Queue-Consumer in den Tests: er arbeitete Nachrichten früherer
-          // Tests (Outbox, seit 2026-11-29 auch Rechnungen) im Hintergrund ab, während
-          // die isolierte Test-Datenbank schon wechselte („SQLITE_READONLY“). Tests
-          // rufen queueHandler/issueDeferredInvoice selbst auf.
-          queueConsumers: {},
           serviceBindings: {
             RETURNS_SUPPLIER_EDGE: { name: Symbol.for("miniflare.kCurrentWorker") as never, entrypoint: "ReturnsSupplierInbox" },
           },

@@ -24,6 +24,7 @@ import { resolvePricingFromDb } from "../services/pricing-resolver";
 import { newId } from "../lib/ids";
 import { isSettled, readOperation, runOperation, settlePending, type CheckoutOperation } from "../services/customer-order-operations";
 import * as orders from "../services/customer-orders";
+import { awaitFreshInvoice } from "../services/invoice-async";
 import { availableQuantities } from "../sourcing/availability";
 
 export const customerApiRoutes = new Hono<AppContext>();
@@ -217,7 +218,7 @@ customerApiRoutes.post("/orders/:id/confirm", async (c) => {
     }
   }
   return c.json(await checkout(c, s, operation_id, { kind: "confirm", order_id: id }, { id, expected_revision }, async () =>
-    viewRecord(c, s, await orders.confirmRecord(c.env, s, id, expected_revision, current))));
+    viewRecord(c, s, await orders.confirmRecord(c.env, s, id, expected_revision, current, (p) => c.executionCtx.waitUntil(p)))));
 });
 
 const CancelBody = z.object({ reason: z.string().max(200).optional(), operation_id: OperationId.optional() }).strict();
@@ -255,8 +256,21 @@ customerApiRoutes.get("/orders", async (c) => {
 
 customerApiRoutes.get("/orders/:id", async (c) => {
   const s = session(c, "read");
-  return c.json(await viewOrder(c, s, c.req.param("id")));
+  return c.json(await viewRecord(c, s, await ownWithFreshInvoice(c, s, c.req.param("id"))));
 });
+
+/**
+ * Eigener Auftrag; ist seine Rechnung eben erst vorgemerkt (Bestätigung vor
+ * Sekunden), wird kurz auf sie gewartet bzw. sie hier ausgestellt
+ * (services/invoice-async.ts → awaitFreshInvoice). Eigentum zuerst.
+ */
+async function ownWithFreshInvoice(c: Context<AppContext>, s: orders.CustomerSession, id: string) {
+  const record = await orders.requireOwn(c.env, s, id);
+  if (await awaitFreshInvoice(c.env, s.tenant_id, id, record.doc.external_refs as Record<string, unknown>)) {
+    return orders.requireOwn(c.env, s, id);
+  }
+  return record;
+}
 
 customerApiRoutes.get("/order-operations/:id", async (c) => {
   const s = session(c, "read");
@@ -277,7 +291,7 @@ customerApiRoutes.get("/order-operations/:id", async (c) => {
 
 customerApiRoutes.get("/orders/:id/invoice", async (c) => {
   const s = session(c, "read");
-  const r = await orders.requireOwn(c.env, s, c.req.param("id"));
+  const r = await ownWithFreshInvoice(c, s, c.req.param("id"));
   const refs = r.doc.external_refs as Record<string, unknown>;
   const key = refs.invoice_pdf_r2_key;
   if (typeof key !== "string" || !key) throw new CodedError("GH-PDF-003");

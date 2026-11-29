@@ -124,3 +124,27 @@ export async function requeuePendingInvoices(env: Env, limit = 50): Promise<numb
   }
   return n;
 }
+
+/**
+ * Für Lesewege der Kunden-App (`GET /orders/:id`, `/invoice`): ist die Rechnung
+ * eben erst vorgemerkt, kurz auf sie warten bzw. sie selbst ausstellen. Die App
+ * öffnet die Bestellung direkt nach dem Bestätigen und lädt sie nur einmal; ohne
+ * das hinge es am Zufall, ob der Hintergrundjob schon fertig ist. Gibt den
+ * `true`, wenn sich der Stand geändert haben kann (dann neu lesen).
+ */
+export async function awaitFreshInvoice(env: Env, tenant_id: string, order_id: string, refs: Record<string, unknown>, maxWaitMs = 3_000): Promise<boolean> {
+  const status = refs.invoice_status;
+  if (status !== "pending" && status !== "issuing") return false;
+  const outcome = await issueDeferredInvoice(env, tenant_id, order_id);
+  if (outcome !== "skipped") return true;
+  // Ein anderer Lauf stellt sie gerade aus: kurz warten.
+  const db = getDb(env.DB);
+  const until = Date.now() + maxWaitMs;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 100));
+    const cur = await ordersRepo.findById(db, tenant_id, order_id);
+    const st = (cur?.doc.external_refs as Record<string, unknown> | undefined)?.invoice_status;
+    if (st !== "pending" && st !== "issuing") return true;
+  }
+  return true;
+}

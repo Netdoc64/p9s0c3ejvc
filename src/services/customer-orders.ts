@@ -23,7 +23,7 @@ import * as ordersRepo from "../repos/orders";
 import { CodedError } from "../errors/catalog";
 import { canTransition, type OrderDoc, type OrderState } from "../schemas/order";
 import { newId } from "../lib/ids";
-import { runChain } from "../orchestrator";
+import { runChain, type Background } from "../orchestrator";
 import { memoCustomer, memoDefaultWarehouse, memoTenant, type ChainMemo } from "../orchestrator/handlers";
 
 export interface CustomerSession { tenant_id: string; customer_id: string }
@@ -173,18 +173,20 @@ export async function createDraftRecord(
   return { doc: result.doc, etag: result.etag };
 }
 
-export async function confirm(env: Env, s: CustomerSession, order_id: string, expectedRevision?: string): Promise<OrderDoc> {
-  return (await confirmRecord(env, s, order_id, expectedRevision)).doc;
+export async function confirm(env: Env, s: CustomerSession, order_id: string, expectedRevision?: string, background?: Background): Promise<OrderDoc> {
+  return (await confirmRecord(env, s, order_id, expectedRevision, undefined, background)).doc;
 }
 
 /**
  * Bestätigen: Bestand buchen, Event, Rechnung VORMERKEN — und einmal speichern.
  * `known` ist ein soeben gelesener, eigener Stand (spart das erneute Lesen);
  * ist er veraltet, scheitert das Speichern an der Version (GH-ORDER-002).
- * Die Rechnung (PDF + R2) entsteht danach über die Queue (services/invoice-async.ts).
+ * Die Rechnung (PDF + R2) entsteht danach (services/invoice-async.ts): mit
+ * `background` (ctx.waitUntil) direkt nach der Antwort, sonst über die Queue.
  */
 export async function confirmRecord(
   env: Env, s: CustomerSession, order_id: string, expectedRevision?: string, known?: { doc: OrderDoc; etag: string },
+  background?: Background,
 ): Promise<{ doc: OrderDoc; etag: string }> {
   const current = known && known.doc.meta.id === order_id && known.doc.meta.tenant_id === s.tenant_id && known.doc.customer_id === s.customer_id
     ? known : await requireOwn(env, s, order_id);
@@ -205,7 +207,7 @@ export async function confirmRecord(
       ],
     },
   };
-  const result = await runChain(env, { doc: planned, etag: current.etag, dirty: true });
+  const result = await runChain(env, { doc: planned, etag: current.etag, dirty: true }, { background });
   return { doc: result.doc, etag: result.etag };
 }
 
