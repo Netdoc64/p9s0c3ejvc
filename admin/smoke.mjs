@@ -21,7 +21,7 @@ try {
   }
   assert.deepEqual(errors, []);
 
-  const livePage = await browser.newPage();
+  const livePage = await browser.newPage({ viewport: { width: 390, height: 844 } });
   let signedIn = false;
   let expired = false;
   let role = "staff";
@@ -40,6 +40,10 @@ try {
   ].map(item => ({ ...item, unit: "Kiste", cost_cents: 235, currency: "EUR", available_quantity: 20, minimum_quantity: 2 }));
   const rules = { strategy: "priority", priority: ["floriday", "file-import"], markup_pct: 30, min_margin_cents: 0, round_to_cents: 1 };
   const members = [{ id: "staff_demo", email: "team@handel.example", role: "owner", disabled_at: null }];
+  const deletedWebhooks = [];
+  const reviewedStaff = [];
+  let webhookListFails = true;
+  let webhookDeleteFails = true;
   await livePage.route("**/config.mjs", route => route.fulfill({
     contentType: "application/javascript",
     body: `export const config = {apiUrl: ${JSON.stringify(new URL(route.request().url()).origin)}, tenant: "demo"};`,
@@ -65,12 +69,39 @@ try {
       if (request.method() === "POST") {
         const { email, role } = request.postDataJSON();
         if (members.some(member => member.email === email)) return route.fulfill({ status: 409, json: { code: "GH-STAFF-001" } });
-        members.push({ id: "staff_new", email, role, disabled_at: null });
+        members.push({ id: `stf_${members.length}`, email, role, disabled_at: null });
       }
       return ok({ data: members });
     }
-    if (url.pathname === "/v1/staff/staff_new" && request.method() === "DELETE") {
-      members.at(-1).disabled_at = "2026-01-01";
+    const member = members.find(member => "/v1/staff/" + member.id === url.pathname);
+    if (member && request.method() === "DELETE") {
+      assert.equal(role, "owner");
+      member.disabled_at = "2026-01-01";
+      return route.fulfill({ status: 204 });
+    }
+    if (url.pathname.endsWith("/webhooks") && url.pathname.startsWith("/v1/staff/")) {
+      assert.equal(role, "owner");
+      assert.equal(request.method(), "GET");
+      const member = members.find(member => `/v1/staff/${member.id}/webhooks` === url.pathname);
+      assert.ok(member.disabled_at);
+      reviewedStaff.push(member.id);
+      if (webhookListFails) {
+        webhookListFails = false;
+        return route.fulfill({ status: 503 });
+      }
+      return ok({ items: member.id === "stf_1" ? ["Bestellungen", "Retouren"].map(description => ({
+        id: description === "Bestellungen" ? "whk_keep" : "whk_delete",
+        url: "https://hooks.example/events", topic_filter: "order.*", description,
+      })) : [] });
+    }
+    if (url.pathname.startsWith("/v1/webhooks/")) {
+      assert.equal(role, "owner");
+      assert.equal(request.method(), "DELETE");
+      if (webhookDeleteFails) {
+        webhookDeleteFails = false;
+        return route.fulfill({ status: 503 });
+      }
+      deletedWebhooks.push(url.pathname);
       return route.fulfill({ status: 204 });
     }
     if (url.pathname === "/v1/modules") return ok({ data: [module] });
@@ -158,6 +189,34 @@ try {
   });
   await livePage.getByRole("button", { name: "neu@handel.example sperren" }).click();
   await livePage.getByRole("row", { name: /neu@handel.example/ }).getByText("Gesperrt").waitFor();
+  const review = livePage.getByRole("region", { name: "Webhooks von neu@handel.example" });
+  await review.getByText(/Die Webhooks konnten nicht geladen werden/).waitFor();
+  await review.getByRole("button", { name: "Webhooks erneut laden" }).click();
+  await review.getByRole("button", { name: "Behalten: Bestellungen" }).click();
+  await review.getByText("„Bestellungen“ bleibt aktiv.").waitFor();
+  const remove = review.getByRole("button", { name: "Löschen: Retouren" });
+  livePage.once("dialog", dialog => dialog.dismiss());
+  await remove.click();
+  assert.deepEqual(deletedWebhooks, []);
+  livePage.once("dialog", dialog => dialog.accept());
+  await remove.click();
+  await review.getByText(/konnte nicht gelöscht werden/).waitFor();
+  livePage.once("dialog", dialog => dialog.accept());
+  await remove.click();
+  await livePage.getByText("„Retouren“ wurde gelöscht.").waitFor();
+  await review.waitFor({ state: "detached" });
+  assert.deepEqual(deletedWebhooks, ["/v1/webhooks/whk_delete"]);
+
+  await livePage.getByLabel("E-Mail-Adresse").fill("leer@handel.example");
+  await livePage.getByRole("button", { name: "Einladen" }).click();
+  await livePage.getByText("leer@handel.example kann jetzt einen Anmeldecode anfordern.").waitFor();
+  livePage.once("dialog", dialog => dialog.accept());
+  const emptyReview = livePage.waitForResponse(response => response.url().endsWith("/v1/staff/stf_2/webhooks"));
+  await livePage.getByRole("button", { name: "leer@handel.example sperren" }).click();
+  await emptyReview;
+  await livePage.getByRole("row", { name: /leer@handel.example/ }).getByText("Gesperrt").waitFor();
+  assert.equal(await livePage.getByRole("region", { name: /Webhooks von/ }).count(), 0);
+  assert.deepEqual(reviewedStaff, ["stf_1", "stf_1", "stf_2"]);
   await livePage.getByRole("link", { name: "Module", exact: true }).click();
   await livePage.getByText("Einrichten", { exact: true }).click();
   await livePage.getByLabel("Käuferkonto").fill("demo");
