@@ -16,11 +16,12 @@ import * as productsRepo from "../repos/products";
 import * as customersRepo from "../repos/customers";
 import * as ordersRepo from "../repos/orders";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
-import { product_images } from "../db/schema/products";
+import { product_images, products } from "../db/schema/products";
 import { productImagePath } from "./product-images";
 import { tenants } from "../db/schema/tenants";
 import { parseCursor, signCursor } from "../lib/http";
-import { resolvePricingFromDb } from "../services/pricing-resolver";
+import { resolvePricingCached } from "../services/pricing-cache";
+import { AVAILABILITY_TTL_MS, CATALOG_TTL_MS, cached, cachedMany, generation, readSession, statHeader, type CacheStat } from "../lib/read-cache";
 import { newId } from "../lib/ids";
 import { isSettled, readOperation, runOperation, settlePending, type CheckoutOperation } from "../services/customer-order-operations";
 import * as orders from "../services/customer-orders";
@@ -42,9 +43,9 @@ function session(c: Context<AppContext>, need: "read" | "write"): orders.Custome
 type Product = NonNullable<Awaited<ReturnType<typeof productsRepo.findById>>>;
 
 /** Jüngstes Bild je Artikel (mandantengetrennt) als öffentliche URL. */
-async function imageUrls(c: Context<AppContext>, tenant_id: string, ids: string[]): Promise<Record<string, string>> {
+async function imageUrls(c: Context<AppContext>, d1: D1Database, tenant_id: string, ids: string[]): Promise<Record<string, string>> {
   if (ids.length === 0) return {};
-  const rows = await getDb(c.env.DB)
+  const rows = await getDb(d1)
     .select({ id: product_images.id, sku_id: product_images.sku_id, created_at: product_images.created_at })
     .from(product_images)
     .where(and(eq(product_images.tenant_id, tenant_id), inArray(product_images.sku_id, ids)))
@@ -53,6 +54,35 @@ async function imageUrls(c: Context<AppContext>, tenant_id: string, ids: string[
   const out: Record<string, string> = {};
   for (const r of rows) if (!out[r.sku_id]) out[r.sku_id] = `${origin}${productImagePath(r.id)}`;
   return out;
+}
+
+/**
+ * Lesewege des Katalogs: Cache (lib/read-cache.ts) und bei Fehlgriff eine
+ * D1-Lesesitzung (Replikate). Der Katalog enthält KEINE Preise, deshalb ist der
+ * Schlüssel je Tenant und nicht je Preisliste. Kommen je Preise in die
+ * Katalogansicht, muss die Preisliste in den Schlüssel.
+ * available_quantity hat eine eigene kurze TTL (AVAILABILITY_TTL_MS).
+ */
+type ReadCtx = { gen: string | null; d1: D1Database; stat: CacheStat; finish: () => void };
+async function readCtx(c: Context<AppContext>, tenant_id: string): Promise<ReadCtx> {
+  const s = readSession(c.env, c.req.header("x-d1-bookmark"));
+  const gen = await generation(c.env, tenant_id);
+  const stat: CacheStat = { hit: 0, miss: 0 };
+  return {
+    gen, d1: s.db, stat,
+    finish: () => {
+      const b = s.bookmark();
+      if (b) c.header("x-d1-bookmark", b);
+      c.header("X-Read-Cache", statHeader(gen, stat));
+    },
+  };
+}
+
+type CatalogPage = { items: Product[]; images: Record<string, string>; next_cursor: string | null };
+
+async function availability(c: Context<AppContext>, r: ReadCtx, tenant_id: string, ids: string[]) {
+  return cachedMany<number | null>(r.gen, tenant_id, "avail", ids, AVAILABILITY_TTL_MS,
+    (missing) => availableQuantities(c.env, tenant_id, missing, r.d1), r.stat);
 }
 
 function productView(p: Product, images: Record<string, string> = {}, available: Record<string, number | null> = {}) {
@@ -95,30 +125,46 @@ customerApiRoutes.get("/products", async (c) => {
   const s = session(c, "read");
   const parsed = ListQuery.safeParse(c.req.query());
   if (!parsed.success) throw new CodedError("GH-INPUT-001", { issues: parsed.error.flatten() });
-  const db = getDb(c.env.DB);
+  const r = await readCtx(c, s.tenant_id);
+  const db = getDb(r.d1);
   const limit = parsed.data.limit ?? 20;
-  if (parsed.data.q) {
-    const items = (await productsRepo.search(db, s.tenant_id, parsed.data.q, limit)).filter((p) => p.status === "active");
-    const imgs = await imageUrls(c, s.tenant_id, items.map((p) => p.id));
-    const avail = await availableQuantities(c.env, s.tenant_id, items.map((p) => p.id));
-    return c.json({ items: items.map((p) => productView(p, imgs, avail)), next_cursor: null });
-  }
-  const cursor = await parseCursor(c.env, parsed.data.cursor);
-  const rows = await productsRepo.list(db, s.tenant_id, { cursor, limit });
-  const last = rows[rows.length - 1];
-  const next_cursor = rows.length === limit && last ? await signCursor(c.env, { created_at: last.created_at, id: last.id }) : null;
-  const active = rows.filter((p) => p.status === "active");
-  const imgs = await imageUrls(c, s.tenant_id, active.map((p) => p.id));
-  const avail = await availableQuantities(c.env, s.tenant_id, active.map((p) => p.id));
-  return c.json({ items: active.map((p) => productView(p, imgs, avail)), next_cursor });
+  const origin = new URL(c.req.url).origin;
+  const { q, cursor: rawCursor } = parsed.data;
+  // Cursor erst nach dem Cache prüfen wäre falsch: ein manipulierter Cursor darf
+  // nie einen Eintrag anlegen. parseCursor wirft bei ungültiger Signatur.
+  const cursor = q ? undefined : await parseCursor(c.env, rawCursor);
+  const key = q ? `search:${limit}:${origin}:${q}` : `cat:${limit}:${origin}:${rawCursor ?? ""}`;
+  const page = await cached<CatalogPage>(r.gen, s.tenant_id, key, CATALOG_TTL_MS, async () => {
+    if (q) {
+      const items = (await productsRepo.search(db, s.tenant_id, q, limit)).filter((p) => p.status === "active");
+      return { items, images: await imageUrls(c, r.d1, s.tenant_id, items.map((p) => p.id)), next_cursor: null };
+    }
+    const rows = await productsRepo.list(db, s.tenant_id, { cursor, limit });
+    const last = rows[rows.length - 1];
+    const next_cursor = rows.length === limit && last ? await signCursor(c.env, { created_at: last.created_at, id: last.id }) : null;
+    const items = rows.filter((p) => p.status === "active");
+    return { items, images: await imageUrls(c, r.d1, s.tenant_id, items.map((p) => p.id)), next_cursor };
+  }, r.stat);
+  const avail = await availability(c, r, s.tenant_id, page.items.map((p) => p.id));
+  r.finish();
+  return c.json({ items: page.items.map((p) => productView(p, page.images, avail)), next_cursor: page.next_cursor });
 });
 
 customerApiRoutes.get("/products/:id", async (c) => {
   const s = session(c, "read");
-  const p = await productsRepo.findById(getDb(c.env.DB), s.tenant_id, c.req.param("id"));
+  const r = await readCtx(c, s.tenant_id);
+  const id = c.req.param("id");
+  const p = await cachedProduct(c, r, s.tenant_id, id);
   if (!p || p.status !== "active") throw new CodedError("GH-PROD-001");
-  return c.json(productView(p, await imageUrls(c, s.tenant_id, [p.id]), await availableQuantities(c.env, s.tenant_id, [p.id])));
+  const images = await cached(r.gen, s.tenant_id, `img:${new URL(c.req.url).origin}:${p.id}`, CATALOG_TTL_MS, () => imageUrls(c, r.d1, s.tenant_id, [p.id]), r.stat);
+  const view = productView(p, images, await availability(c, r, s.tenant_id, [p.id]));
+  r.finish();
+  return c.json(view);
 });
+
+async function cachedProduct(c: Context<AppContext>, r: ReadCtx, tenant_id: string, id: string): Promise<Product | null> {
+  return cached(r.gen, tenant_id, `prod:${id}`, CATALOG_TTL_MS, async () => (await productsRepo.findById(getDb(r.d1), tenant_id, id)) ?? null, r.stat);
+}
 
 // ── Preisvorschau ────────────────────────────────────────────────────────
 const QuoteBody = z.object({ sku_id: z.string().startsWith("sku_"), qty: z.number().int().positive().max(100_000) }).strict();
@@ -127,11 +173,20 @@ customerApiRoutes.post("/quotes", async (c) => {
   const s = session(c, "read");
   const parsed = QuoteBody.safeParse(await c.req.json().catch(() => ({})));
   if (!parsed.success) throw new CodedError("GH-INPUT-001", { issues: parsed.error.flatten() });
-  const db = getDb(c.env.DB);
-  const p = await productsRepo.findById(db, s.tenant_id, parsed.data.sku_id);
+  const rc = await readCtx(c, s.tenant_id);
+  // Ein Eintrag je Tenant statt je Artikel: Die Vorschau fragt quer durch den
+  // Katalog, je Artikel träfe der Cache unter Last kaum (Lasttest 29.11.).
+  const index = await cached(rc.gen, s.tenant_id, "pidx", CATALOG_TTL_MS, async () => {
+    const rows = await getDb(rc.d1).select({ id: products.id, name: products.name, status: products.status })
+      .from(products).where(and(eq(products.tenant_id, s.tenant_id), isNull(products.deleted_at)));
+    return Object.fromEntries(rows.map((r) => [r.id, { id: r.id, name: r.name, status: r.status }]));
+  }, rc.stat);
+  const p = index[parsed.data.sku_id];
   if (!p || p.status !== "active") throw new CodedError("GH-PROD-001");
   const checked_at = new Date().toISOString();
-  const r = await resolvePricingFromDb(db, { tenant_id: s.tenant_id, customer_id: s.customer_id, sku_id: p.id, qty: parsed.data.qty, on_date: checked_at });
+  // Kundenspezifisch: Schlüssel je Kunde bzw. Preisliste (services/pricing-cache.ts).
+  const r = await resolvePricingCached(getDb(rc.d1), rc.gen, rc.stat, { tenant_id: s.tenant_id, customer_id: s.customer_id, sku_id: p.id, qty: parsed.data.qty, on_date: checked_at });
+  rc.finish();
   return c.json({
     sku_id: p.id,
     name: p.name,

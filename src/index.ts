@@ -22,6 +22,7 @@ import { mcpRoutes } from "./routes/mcp";
 import { devicesRoutes } from "./routes/devices";
 import { dsgvoRoutes } from "./routes/dsgvo";
 import { customerAuth } from "./middleware/customer-auth";
+import { invalidateReadCache } from "./middleware/read-cache";
 import { clientVersionGuard } from "./middleware/client-version";
 import { customerApiRoutes } from "./routes/customer-api";
 import { productImagesRoutes } from "./routes/product-images";
@@ -98,7 +99,11 @@ customer.use("*", customerAuth());
 customer.use("*", clientVersionGuard());
 // Idempotenz je KUNDE (siehe middleware/idempotency.ts): eine Wiederholung nach
 // Netzverlust liefert dieselbe Antwort statt einer zweiten Bestellung.
-customer.use("*", idempotency());
+// Ausnahme: die Preisvorschau ist ein reiner Leseweg (POST nur wegen des
+// Bodys). Eine Idempotenz-Sperre kostete dort zwei D1-Schreibzugriffe je
+// Anfrage und nichts schützte sie (docs/lasttest-2026-11.md).
+const customerIdempotency = idempotency();
+customer.use("*", (c, next) => (c.req.method === "POST" && c.req.path === "/v1/customer/quotes" ? next() : customerIdempotency(c, next)));
 customer.route("/devices", devicesRoutes);
 customer.route("/", customerApiRoutes);
 customer.route("/orders", customerReturnsRoutes);
@@ -109,6 +114,9 @@ const v1 = new Hono<AppContext>();
 // API-Key + HMAC ODER Mitarbeiter-Token (siehe middleware/tenant-auth.ts)
 v1.use("*", tenantAuth());
 v1.use("*", idempotency());
+// Kunden-Lesecache (lib/read-cache.ts) gezielt ungültig machen, sobald sich
+// Artikel, Preise, Kundenzuordnungen, Lieferanten oder Sourcing ändern.
+v1.use("*", invalidateReadCache());
 v1.route("/customers", customersRoutes);
 v1.route("/products", productsRoutes);
 v1.route("/suppliers", suppliersRoutes);

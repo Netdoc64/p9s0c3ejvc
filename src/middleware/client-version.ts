@@ -19,10 +19,22 @@ type MinVersion = typeof client_min_versions.$inferSelect | null;
 const minVersionCache = new Map<string, { at: number; cfg: MinVersion }>();
 export function resetMinVersionCache(): void { minVersionCache.clear(); }
 
+// Gleichzeitige Fehlgriffe teilen sich EINE Abfrage: Nach Ablauf fragten sonst
+// alle laufenden Anfragen des Isolats D1 (Lasttest 29.11., 40 Clients).
+const minVersionLoading = new Map<string, Promise<MinVersion>>();
+
 async function minVersion(db: ReturnType<typeof getDb>, tenant_id: string, platform: string): Promise<MinVersion> {
   const key = `${tenant_id}|${platform}`;
   const hit = minVersionCache.get(key);
   if (hit && Date.now() - hit.at < MIN_VERSION_TTL_MS) return hit.cfg;
+  const running = minVersionLoading.get(key);
+  if (running) return running;
+  const p = loadMinVersion(db, tenant_id, platform, key).finally(() => minVersionLoading.delete(key));
+  minVersionLoading.set(key, p);
+  return p;
+}
+
+async function loadMinVersion(db: ReturnType<typeof getDb>, tenant_id: string, platform: string, key: string): Promise<MinVersion> {
   const rows = await db.select().from(client_min_versions).where(and(eq(client_min_versions.tenant_id, tenant_id), eq(client_min_versions.platform, platform))).limit(1);
   const cfg = rows[0] ?? null;
   if (minVersionCache.size > 1000) minVersionCache.clear();
