@@ -89,6 +89,54 @@ Unter 1 s p95 bringen das nur Umbauten im Bestell- und Geldweg. Die gehören in 
 
 **Kapazität (Stress-Profil):** Mehr als ~150 Anfragen/s auf einen Lese-Weg überlasten die eine D1-Datenbank. Das entspricht grob einigen hundert gleichzeitig aktiven App-Nutzern. Darüber helfen D1-Lesereplikate (Sessions-API) für Katalog und Angebote, ein Edge-Cache für die Katalogseite und am Ende eine Datenbank je Tenant.
 
+## Nachtrag 29.11.2026: Lesekapazität der Kunden-Lesewege
+
+Ziel: Katalog, Suche und Preisvorschau halten **40 Clients ohne Pause** (doppelte Stress-Last) unter 1 % Fehlern. Gemessen auf Staging mit `scripts/load-hot-paths.ts run catalog catalog_search quote` auf einem frischen `seed-load`-Tenant (danach `--drop`). `scripts/load-test.ts` passt nicht dazu: Es misst die Händler-API mit festen Demo-Kunden, die der Last-Tenant nicht hat. **Vorher** ist `main` (c04f81c), **nachher** dieser Zweig.
+
+| Weg | Last | Fehler vorher | Fehler nachher | Anfragen/s vorher → nachher | p50 vorher → nachher | p95 nachher | p99 nachher |
+|---|---|---|---|---|---|---|---|
+| Katalog-Seite | 20 ohne Pause | 32,3 % | **0 %** | 213 → 659 | 105 → 24 ms | 43 ms | 266 ms |
+| Katalog-Suche | 20 ohne Pause | 14,85 % | **0 %** | 166 → 434 | 128 → 25 ms | 128 ms | 166 ms |
+| Preisvorschau | 20 ohne Pause | 0 % | **0 %** | 83 → 594 | 238 → 24 ms | 79 ms | 136 ms |
+| Katalog-Seite | 40 ohne Pause | 71,76 % | **0 %** (zwei Läufe) | 506 → 1.322–1.393 | 179 → 25 ms | 46–48 ms | 76–119 ms |
+| Katalog-Suche | 40 ohne Pause | 74,49 % | **0 %** (zwei Läufe) | 529 → 951–974 | 198 → 24 ms | 110–115 ms | 191–199 ms |
+| Preisvorschau | 40 ohne Pause | 61,58 % | **0–2,13 %** (drei Läufe: 2,13 / 0 / 0,65) | 130 → 969–1.232 | 273 → 24–35 ms | 65–77 ms | 111–133 ms |
+
+Die Vorher-Zahlen bei 20 liegen über denen vom 28.11. (Katalog 32 % statt 28 %). Bei der Preisvorschau schickt das Lastskript einen `X-Idempotency-Key` mit, die App tut das nicht. Vorher kostete das je Vorschau zwei D1-Schreibzugriffe (siehe unten).
+
+### Was geändert wurde
+
+| Engpass | Änderung | Wirkung |
+|---|---|---|
+| Jede Katalogseite: Liste, Bilder, Verfügbarkeit aus D1 (3 Aufrufe) | **Lesecache** (`src/lib/read-cache.ts`): Speicher je Isolat, Katalogseite/Suche/Artikel 30 s, `available_quantity` eigene TTL **5 s** | Katalog 40 Clients 72 % → 0 % Fehler |
+| Invalidierung | **Generation je Tenant** in KV, Teil jedes Schlüssels. Neue Generation nach erfolgreichen Änderungen unter `/v1/products`, `/pricing`, `/customers`, `/suppliers`, `/sourcing`, `/modules`, nach `recompute` und nach dem Preis-Feed | Änderung sofort sichtbar im Rechenzentrum des Schreibers, anderswo nach ≤ 90 s (KV-Randcache 60 s + TTL 30 s) |
+| Preisvorschau: Artikel + 2 Preis-Batches je Anfrage | Preisdaten **je Kunde** (Zuweisung, Sonderpreise) und **je Preisliste** (Einträge, Staffeln), Artikelverzeichnis je Tenant (`src/services/pricing-cache.ts`). Die Preis-Engine ist unverändert, Bestellungen rechnen weiter direkt gegen D1 | Vorschau 40 Clients 62 % → < 1 % |
+| Preisvorschau lief durch die Idempotenz-Sperre (D1-INSERT + UPDATE je Anfrage) | `POST /v1/customer/quotes` ist von der Sperre ausgenommen: reiner Leseweg, ohne Nebenwirkung | zwei D1-Schreibzugriffe weniger je Vorschau |
+| Nach Ablauf des KV-Tenant-Eintrags fragte jede Anfrage D1 (KV hält am Rand auch „nicht da“ fest) | `getTenantById`: 10 s je Isolat und eine gemeinsame Ladung (nur Staging/Production) | Vorschau 40 Clients 7 % → < 1 % |
+| Mindestversion: gleichzeitige Fehlgriffe je Isolat | eine gemeinsame Ladung je (Tenant, Plattform) | – |
+| Viele Anfragen verfehlen gleichzeitig denselben Schlüssel | gemeinsame Ladung je Schlüssel (single flight) | eine D1-Abfrage statt einer je wartender Anfrage |
+
+Warum nicht die Cache API: Auf `workers.dev` (Staging) ist sie wirkungslos, und sie gilt nur je Rechenzentrum. KV als Speicher verträgt nur einen Schreibvorgang je Schlüssel und Sekunde. Der Diagnose-Header `X-Read-Cache: hit=… miss=…` (oder `off`) zeigt je Antwort, was aus dem Cache kam.
+
+**Konsistenz:**
+- `available_quantity` kann höchstens 5 s zu hoch sein. Die Bestellung prüft weiter hart (`reserve_stock`).
+- Der Katalog enthält keine Preise, deshalb gilt sein Schlüssel je Tenant. Kommen je Preise in die Katalogansicht, muss die Preisliste in den Schlüssel.
+- Die Preisvorschau trägt Kunde bzw. Preisliste im Schlüssel. Kein Kunde sieht den Preis eines anderen (Test `tests/routes/read-cache.spec.ts`).
+- Der Cache ist lokal und in Tests aus. Tests schalten ihn über den KV-Schalter `readcache:enabled` ein.
+
+### D1-Lesereplikate (Sessions API)
+
+Eingebaut für die Fehlgriffe der Kunden-Lesewege: `env.DB.withSession(…)` (`readSession` in `src/lib/read-cache.ts`). Ohne Bookmark startet die Sitzung `first-unconstrained`. Bringt der Client `x-d1-bookmark` mit, liest sie mindestens diesen Stand („lies deine eigene Schreiboperation“), und die Antwort gibt das neue Bookmark zurück. Die Kunden schreiben auf diesen Wegen nichts selbst. Händler-Schreibwege und der Bestellweg lesen weiter von der Primärinstanz. wrangler 4.86 und `@cloudflare/workers-types` kennen `withSession`. Ohne aktivierte Replikation geht alles an die Primärinstanz, gleichwertig zu vorher.
+
+**Die Replikation ist auf Staging und Production aus** (`wrangler d1 info grosshandel-staging` → `read_replication.mode: disabled`). Einschalten ist eine Einstellung der Datenbank im Konto. Sie ist hier nicht ausgeführt worden. Im Dashboard: D1 → Datenbank → Settings → Enable Read Replication. Oder per REST mit einem API-Token mit `D1:Edit`:
+
+```powershell
+$h = @{ Authorization = "Bearer $env:CLOUDFLARE_API_TOKEN"; "Content-Type" = "application/json" }
+Invoke-RestMethod -Method Put -Headers $h -Body '{"read_replication":{"mode":"auto"}}' "https://api.cloudflare.com/client/v4/accounts/<konto-id>/d1/database/<database-id>"
+```
+
+**Was noch offen ist:** Die restlichen Fehler der Preisvorschau bei 40 Clients (bis 2 %, je nach Lauf) entstehen, wenn Isolate ihre Preisdaten je Kunde zum ersten Mal laden (`db.batch`, „D1 DB is overloaded“). Genau diese Lesezugriffe würden die Replikate abfangen. Ohne Replikation bleibt als Hebel, die Preisdaten je Tenant statt je Kunde zu laden. Das wird bei Tenants mit vielen Sonderpreisen groß.
+
 ## Wiederholen
 
 ```
