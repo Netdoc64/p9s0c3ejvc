@@ -1,0 +1,18 @@
+{
+  "format": "codemap-kosten",
+  "version": 1,
+  "repo": "Netdoc64/p9s0c3ejvc",
+  "waehrung": "USD",
+  "basis": "Listenpreise",
+  "summe": 2.6,
+  "prs": 5,
+  "jePr": {
+    "8": 0.3,
+    "9": 0.68,
+    "10": 0.29,
+    "13": 0.25,
+    "14": 0.19
+  },
+  "ohnePr": 0.9,
+  "stand": "2026-12-09T11:59:44.268Z"
+}
